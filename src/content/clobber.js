@@ -102,6 +102,10 @@
     .thead { display: flex; align-items: center; gap: 8px; padding: 10px 12px; cursor: pointer; user-select: none; }
     .logo { font-weight: 700; font-size: 13px; letter-spacing: -.01em; }
     .count { font-size: 12px; color: #aaa; flex: 1; white-space: nowrap; }
+    .count.hint { color: #fff; }
+    .kbd { display: inline-block; min-width: 18px; height: 18px; padding: 0 4px; margin-right: 5px; border-radius: 4px;
+           background: #2a2a2a; box-shadow: inset 0 0 0 1px #4a4a4a, 0 1px 0 #4a4a4a; color: #fff;
+           font-size: 11px; font-weight: 600; line-height: 18px; text-align: center; vertical-align: 1px; }
     .switch { width: 30px; height: 18px; border-radius: 9px; background: #444; position: relative; cursor: pointer; flex: none; }
     .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: left .15s; }
     .switch.on { background: #3b82f6; }
@@ -123,8 +127,10 @@
     .actions { display: flex; gap: 6px; padding: 10px 12px 12px; }
     .actions .btn { background: #262626; color: #fff; }
     .actions .btn.primary { background: #3b82f6; flex: 1; }
-    .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #111; color: #fff; font-size: 13px;
-             padding: 9px 14px; border-radius: 10px; pointer-events: none; opacity: 0; transition: opacity .2s; }
+    .toast { position: fixed; left: 50%; bottom: 72px; transform: translateX(-50%); background: #111; color: #fff; font-size: 13px;
+             padding: 9px 14px; border-radius: 10px; pointer-events: none; opacity: 0; transition: opacity .2s;
+             box-shadow: 0 10px 40px rgba(0,0,0,.35); max-width: calc(100vw - 32px); text-align: center; }
+    .toast .kbd { margin: 0 2px; }
     .toast.show { opacity: 1; }
   </style>
   <div class="box hover"><span class="tag"></span></div>
@@ -455,7 +461,10 @@
   const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
   function renderTray() {
     const np = pagesIn(notes).length;
-    const count = on ? (notes.length ? `${plural(notes.length, 'note')} · ${plural(np, 'page')}` : 'No notes yet') : 'Off';
+    // Until the first note, the pill says how to make one.
+    const hint = on && !notes.length;
+    const count = !on ? 'Off' : hint ? `<span class="kbd">${MODLABEL}</span>click anything to add a note`
+      : `${plural(notes.length, 'note')} · ${plural(np, 'page')}`;
     tray.className = 'tray' + (trayOpen && on ? '' : ' min');
     let body = '';
     if (trayOpen && on) {
@@ -484,7 +493,7 @@
       body += `</div></div>`;
       if (view === 'notes') body += `<div class="actions"><button class="btn primary" data-act="copy" ${notes.length ? '' : 'disabled'}>Copy summary</button><button class="btn" data-act="clear" ${notes.length ? '' : 'disabled'}>Clear</button></div>`;
     }
-    tray.innerHTML = `<div class="thead"><span class="logo">Clobber</span><span class="count">${count}</span><span class="switch ${on ? 'on' : ''}" title="Edit mode"></span></div>${body}`;
+    tray.innerHTML = `<div class="thead"><span class="logo">Clobber</span><span class="count${hint ? ' hint' : ''}">${count}</span><span class="switch ${on ? 'on' : ''}" title="Edit mode"></span></div>${body}`;
   }
   tray.addEventListener('click', e => {
     const t = e.target.closest('[data-view],[data-del],[data-go],[data-act],[data-recopy],.switch,.thead');
@@ -554,10 +563,19 @@
     toast(HELPER ? 'Summary copied. Paste it, or ask Claude to apply the Clobber notes.' : 'Summary copied. Paste it into any model.');
   }
   let tt;
-  function toast(msg) { toastEl.textContent = msg; toastEl.classList.add('show'); clearTimeout(tt); tt = setTimeout(() => toastEl.classList.remove('show'), 2400); }
+  function toast(msg, ms = 2400, html = false) {
+    toastEl[html ? 'innerHTML' : 'textContent'] = msg; toastEl.classList.add('show');
+    clearTimeout(tt); tt = setTimeout(() => toastEl.classList.remove('show'), ms);
+  }
+  const k = `<span class="kbd">${MODLABEL}</span>`;
+  const nw = t => `<span style="white-space:nowrap">${t}</span>`;
+  const announce = () => toast(`Edit mode on · ${nw(`hold ${k} to see`)}, ${nw(`${k}-click to add a note`)}`, 3200, true);
 
   // ---------- on / off ----------
-  function setOn(v, fromTray) {
+  // `announce` is set when the user just switched it on (toolbar, shortcut or tray),
+  // never on page loads, so browsing between pages stays quiet.
+  function setOn(v, fromTray, shout) {
+    const was = on;
     on = v;
     if (!on) endEdit(false);
     // Outside the extension there is no toolbar button, so the tray stays as an Off pill.
@@ -565,8 +583,9 @@
     if (fromTray && EXT) chrome.runtime.sendMessage({ type: 'clobber:set', on }).catch(() => {});
     else if (!EXT) save(K.on, on);
     renderPins(); renderTray();
+    if (on && (shout || (fromTray && !was))) announce();
   }
-  if (EXT) chrome.runtime.onMessage.addListener(m => { if (m && m.type === 'clobber:state') setOn(!!m.on, false); });
+  if (EXT) chrome.runtime.onMessage.addListener(m => { if (m && m.type === 'clobber:state') setOn(!!m.on, false, !!m.announce); });
 
   renderTray();
   if (on || !EXT) mount();

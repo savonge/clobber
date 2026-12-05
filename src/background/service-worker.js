@@ -15,11 +15,17 @@ async function setOn(tabId, on) {
   else await chrome.storage.session.remove(key(tabId));
   await paint(tabId, on);
   // Pages opened before the extension was installed or reloaded have no content script yet.
-  try { await chrome.tabs.sendMessage(tabId, { type: 'clobber:state', on }); }
+  const msg = { type: 'clobber:state', on, announce: on };
+  try { await chrome.tabs.sendMessage(tabId, msg); }
   catch {
     if (!on) return;
     try {
       await chrome.scripting.executeScript({ target: { tabId }, files: ['content/clobber.js'] });
+      // The fresh script mounts itself; tell it once it's listening so it shows the hint.
+      for (let i = 0; i < 10; i++) {
+        await new Promise(r => setTimeout(r, 100));
+        try { await chrome.tabs.sendMessage(tabId, msg); break; } catch {}
+      }
     } catch { /* chrome:// pages, the Web Store and the like refuse content scripts */ }
   }
 }

@@ -1,948 +1,575 @@
-/*
-  Clobber — inline editor for static HTML sites (Chrome extension content script)
-  ────────────────────────────────────────────────────────────────────────────────
-  Activated via extension popup or service worker message.
-  Hold Cmd to see hover hints. Cmd-Click text/image to edit. Cmd-Shift-
-  Click an image to remove it. Cmd-S or the Save button writes to disk.
+/* Clobber 2: point at a live page, say what should change, hand it to any AI.
+ *
+ * Hold Cmd (Ctrl on Windows) to see what you would select, Cmd-click to annotate.
+ * Text is edited in place, images can be swapped for a file from your computer.
+ * Plain clicks are never touched. Notes persist across pages; Copy summary puts a
+ * Markdown brief on the clipboard and keeps the last 3 batches in a log.
+ *
+ * One file, three hosts:
+ *   - Chrome extension: content script; storage, on/off and image saving go
+ *     through chrome.* and the service worker.
+ *   - Claude Code skill: served by skill/clobber-helper.js, which injects it into
+ *     the pages it proxies; images and summaries are saved through the helper.
+ *   - Standalone (any <script> tag): localStorage only, image paths unknown.
+ */
+(async () => {
+  if (window.__clobber2) return;
+  window.__clobber2 = true;
 
-  Save tiers (tried in order):
-    1. File System Access API   — Chrome / Edge / Arc / Brave.
-    2. Optional Node helper     — config.helperUrl ?? null.
-    3. Download fallback        — every browser.
+  // ---------- host ----------
+  const EXT = typeof chrome !== 'undefined' && !!(chrome.runtime && chrome.runtime.id);
+  const HELPER = !EXT && !!document.querySelector('script[data-clobber-helper]');
 
-  Defense in depth:
-    • Source-DOM pairing — dynamic JS-built content is never editable.
-    • Byte-range patches — saves splice into the original source string;
-      nothing outside an edit moves. Git diffs stay minimal.
-    • Sanity check       — confirms before writing if size delta is large.
-    • Timestamped backups — every overwrite copies the prior file into
-      <backupDir>/<basename>.<timestamp>.<ext> first.
+  const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+  const MODKEY = isMac ? 'Meta' : 'Control';
+  const modOf = e => (isMac ? e.metaKey : e.ctrlKey);
+  const MODLABEL = isMac ? '⌘' : 'Ctrl';
 
-  Configuration (all optional):
-    window.CLOBBER_CONFIG = {
-      helperUrl:        'http://localhost:8787',
-      backupDir:        '.clobber-backups',
-      blockPaths:       [/-legacy\.html$/],
-      blockSelectors:   'nav, footer',
-      suspiciousBytes:  5000,
-      suspiciousPct:    10,
-      entityMap:        { ' ': '&nbsp;', '·': '&middot;', '©': '&copy;', '—': '&mdash;', '–': '&ndash;' },
-    };
+  // ---------- storage: chrome.storage.local in the extension, localStorage elsewhere ----------
+  const K = { notes: 'clobber2.notes', log: 'clobber2.log', on: 'clobber2.on', open: 'clobber2.trayOpen' };
+  const lsGet = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+  async function load(k, d) {
+    if (EXT) { const r = await chrome.storage.local.get(k); return r[k] ?? d; }
+    return lsGet(k, d);
+  }
+  function save(k, v) {
+    if (EXT) chrome.storage.local.set({ [k]: v });
+    else localStorage.setItem(k, JSON.stringify(v));
+  }
+  let notes = await load(K.notes, []);
+  let log = await load(K.log, []);
+  let trayOpen = await load(K.open, false);
+  // On/off: per tab in the extension (kept by the service worker), per site elsewhere.
+  let on = EXT ? !!(await chrome.runtime.sendMessage({ type: 'clobber:hello' }).catch(() => null))?.on : lsGet(K.on, true);
+  let view = 'notes'; // notes | log
+  // Notes written in another tab show up here too.
+  const external = (k, v) => {
+    if (k === K.notes) { notes = v || []; renderPins(); renderTray(); }
+    if (k === K.log) { log = v || []; renderTray(); }
+  };
+  if (EXT) chrome.storage.onChanged.addListener((ch, area) => { if (area === 'local') for (const k in ch) external(k, ch[k].newValue); });
+  else addEventListener('storage', e => { if (e.key) external(e.key, lsGet(e.key, null)); });
 
-  License: MIT
-*/
-/* CLOBBER_MARKER_V1 */
-(function(){
+  // ---------- UI host in a shadow root so page CSS can't touch it ----------
+  const host = document.createElement('clobber-ui');
+  host.style.cssText = 'all: initial; position: fixed; inset: 0; pointer-events: none; z-index: 2147483647;';
+  const root = host.attachShadow({ mode: 'open' });
+  root.innerHTML = `
+  <style>
+    :host { all: initial; }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif; }
+    .box { position: fixed; pointer-events: none; border-radius: 3px; display: none; }
+    .hover { outline: 1.5px dashed #3b82f6; outline-offset: 2px; background: rgba(59,130,246,.06); }
+    .sel { outline: 2px solid #3b82f6; outline-offset: 2px; }
+    .tag { position: absolute; left: -2px; top: -22px; font: 500 11px/1 ui-monospace, Menlo, monospace; color: #fff;
+           background: #3b82f6; padding: 4px 6px; border-radius: 4px; white-space: nowrap; }
+    .pin { position: fixed; pointer-events: auto; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%;
+           background: #3b82f6; color: #fff; font: 600 11px/22px system-ui; text-align: center; cursor: pointer;
+           box-shadow: 0 0 0 2px #fff, 0 2px 6px rgba(0,0,0,.3); }
+    .pin.flash { animation: flash .9s ease 2; }
+    @keyframes flash { 50% { transform: scale(1.5); } }
 
-  let active = false;
-  let cleanupFn = null;
+    .pop { position: fixed; pointer-events: auto; width: 300px; background: #fff; color: #111; border-radius: 12px;
+           box-shadow: 0 10px 40px rgba(0,0,0,.25), 0 0 0 1px rgba(0,0,0,.06); padding: 10px; display: none; }
+    .pop .row { display: flex; align-items: center; gap: 6px; }
+    .pop .el { flex: 1; font: 500 11px/1.3 ui-monospace, Menlo, monospace; color: #555; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .btn { border: 0; border-radius: 7px; padding: 6px 9px; font-size: 12px; font-weight: 500; cursor: pointer; background: #f1f1f3; color: #111; }
+    .btn:hover { background: #e6e6ea; }
+    .btn:disabled { opacity: .4; cursor: default; }
+    .btn.primary { background: #111; color: #fff; }
+    .btn.primary:hover { background: #333; }
+    .btn.ghost { background: transparent; color: #666; padding: 4px 6px; }
+    textarea { width: 100%; margin-top: 8px; border: 1px solid #ddd; border-radius: 8px; padding: 8px; font-size: 13px;
+               line-height: 1.4; resize: none; height: 64px; outline: none; color: #111; background: #fff; }
+    textarea:focus { border-color: #3b82f6; }
+    .hint { font-size: 11px; color: #888; margin-top: 6px; }
+    .change { display: none; margin-top: 8px; font-size: 13px; line-height: 1.45; background: #f6f7f9; border-radius: 8px;
+              padding: 8px 9px; color: #111; max-height: 140px; overflow: auto; }
+    .change .lbl, .imgrow .lbl { display: block; font-size: 10px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: #2563eb; margin-bottom: 4px; }
+    .change del { color: #b91c1c; background: #fee2e2; text-decoration: line-through; border-radius: 3px; padding: 0 2px; }
+    .change ins { color: #166534; background: #dcfce7; text-decoration: none; border-radius: 3px; padding: 0 2px; }
+    .imgrow { display: none; gap: 10px; align-items: center; margin-top: 8px; background: #f6f7f9; border-radius: 8px; padding: 8px 9px; }
+    .thumb { width: 64px; height: 48px; border-radius: 6px; background: #ddd center/cover no-repeat; flex: none; box-shadow: inset 0 0 0 1px rgba(0,0,0,.08); }
+    .imeta { flex: 1; min-width: 0; }
+    .iname { font-size: 11px; line-height: 1.4; color: #555; margin-top: 6px; overflow-wrap: anywhere; }
+    .iname b { color: #111; font-weight: 600; }
+    .iname code { font: 10.5px ui-monospace, Menlo, monospace; color: #2563eb; }
+    .pop .foot { justify-content: space-between; margin-top: 8px; }
 
-  // ── extension message listener ────────────────────────────────────
-  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if (msg.action === 'toggle-clobber') {
-      if (active) {
-        deactivate();
+    .tray { position: fixed; right: 16px; bottom: 16px; pointer-events: auto; background: #111; color: #fff; border-radius: 14px;
+            box-shadow: 0 10px 40px rgba(0,0,0,.35); width: 320px; overflow: hidden; }
+    .tray.min { width: auto; }
+    .thead { display: flex; align-items: center; gap: 8px; padding: 10px 12px; cursor: pointer; user-select: none; }
+    .logo { font-weight: 700; font-size: 13px; letter-spacing: -.01em; }
+    .count { font-size: 12px; color: #aaa; flex: 1; white-space: nowrap; }
+    .switch { width: 30px; height: 18px; border-radius: 9px; background: #444; position: relative; cursor: pointer; flex: none; }
+    .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: left .15s; }
+    .switch.on { background: #3b82f6; }
+    .switch.on::after { left: 14px; }
+    .tbody { border-top: 1px solid #2a2a2a; max-height: 50vh; overflow: auto; }
+    .tabs { display: flex; gap: 4px; padding: 8px 12px 0; }
+    .tabs .btn { background: transparent; color: #888; }
+    .tabs .btn.cur { background: #262626; color: #fff; }
+    .list { padding: 6px 12px; }
+    .page { font: 500 11px/1.2 ui-monospace, Menlo, monospace; color: #888; margin: 10px 0 4px; }
+    .item { display: flex; gap: 8px; align-items: flex-start; padding: 6px 0; font-size: 13px; line-height: 1.35; }
+    .item .n { flex: none; width: 18px; height: 18px; border-radius: 50%; background: #3b82f6; font-size: 10px; font-weight: 600; text-align: center; line-height: 18px; }
+    .item .t { flex: 1; cursor: pointer; }
+    .item .t small { display: block; color: #888; font-size: 11px; margin-top: 2px; }
+    .item .x { background: none; border: 0; color: #666; cursor: pointer; font-size: 14px; padding: 0 2px; }
+    .item .x:hover { color: #fff; }
+    .empty { color: #999; font-size: 12px; line-height: 1.5; padding: 10px 0; }
+    .empty b { color: #fff; }
+    .actions { display: flex; gap: 6px; padding: 10px 12px 12px; }
+    .actions .btn { background: #262626; color: #fff; }
+    .actions .btn.primary { background: #3b82f6; flex: 1; }
+    .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #111; color: #fff; font-size: 13px;
+             padding: 9px 14px; border-radius: 10px; pointer-events: none; opacity: 0; transition: opacity .2s; }
+    .toast.show { opacity: 1; }
+  </style>
+  <div class="box hover"><span class="tag"></span></div>
+  <div class="box sel"></div>
+  <div class="pins"></div>
+  <div class="pop">
+    <div class="row">
+      <span class="el"></span>
+      <button class="btn parent" title="Select parent (↑)">↑ Parent</button>
+      <button class="btn ghost close" title="Cancel (Esc)">✕</button>
+    </div>
+    <div class="change"></div>
+    <div class="imgrow">
+      <div class="thumb"></div>
+      <div class="imeta"><span class="lbl">Image</span><button class="btn pick">Choose image…</button><div class="iname"></div></div>
+      <input type="file" accept="image/*" hidden>
+    </div>
+    <textarea placeholder="What should change?"></textarea>
+    <div class="row foot">
+      <span class="hint"></span>
+      <button class="btn primary save">Add note</button>
+    </div>
+  </div>
+  <div class="tray"></div>
+  <div class="toast"></div>`;
+  // Mounted only while edit mode is on, so pages where it's off are left untouched.
+  const mount = () => { if (!host.isConnected) document.documentElement.appendChild(host); };
+  const unmount = () => host.remove();
+
+  const $ = s => root.querySelector(s);
+  const hoverBox = $('.hover'), hoverTag = $('.hover .tag'), selBox = $('.sel'), pinsEl = $('.pins');
+  const pop = $('.pop'), popEl = $('.pop .el'), popTa = $('.pop textarea'), popHint = $('.pop .hint'), popChange = $('.pop .change');
+  const imgRow = $('.imgrow'), thumb = $('.thumb'), iname = $('.iname'), fileIn = $('.imgrow input');
+  const tray = $('.tray'), toastEl = $('.toast');
+  const isOurs = e => e.composedPath().includes(host);
+
+  // ---------- element helpers ----------
+  const INLINE = new Set(['A','B','STRONG','I','EM','SPAN','SMALL','SUP','SUB','BR','MARK','CODE','ABBR','U','S']);
+  const isTextEl = el => el.innerText && el.innerText.trim() && el.children.length < 20 &&
+    [...el.querySelectorAll('*')].every(c => INLINE.has(c.tagName)) && !['INPUT','TEXTAREA','SELECT','IMG','SVG','VIDEO','CANVAS'].includes(el.tagName);
+  const bgUrl = el => { const m = getComputedStyle(el).backgroundImage.match(/url\(["']?(.*?)["']?\)/); return m ? m[1] : null; };
+  const isImage = el => el.tagName === 'IMG' || !!bgUrl(el);
+  const kb = n => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+  const SAVE_DIR = EXT ? 'Downloads/Clobber' : HELPER ? '~/.clobber/images' : null;
+  // Saves a chosen image somewhere an AI agent can read it, returns its absolute path.
+  async function saveImage(file) {
+    if (EXT) {
+      const dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(file); });
+      const r = await chrome.runtime.sendMessage({ type: 'clobber:save-image', name: file.name, dataUrl }).catch(() => null);
+      return r && r.path || null;
+    }
+    if (HELPER) {
+      const r = await fetch('/__clobber/image?name=' + encodeURIComponent(file.name), { method: 'POST', body: file }).catch(() => null);
+      return r && r.ok ? (await r.json()).path : null;
+    }
+    return null;
+  }
+  const words = s => s.trim().split(/\s+/).filter(Boolean);
+  // Word-level diff, deletions before insertions, long text trimmed to the changed part plus context.
+  function diffHTML(a, b) {
+    const A = words(a), B = words(b), n = A.length, m = B.length;
+    if (n * m > 250000) return `<del>${esc(a)}</del> <ins>${esc(b)}</ins>`;
+    const L = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+      L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+    const out = []; let i = 0, j = 0;
+    while (i < n || j < m) {
+      if (i < n && j < m && A[i] === B[j]) { out.push(['=', A[i]]); i++; j++; }
+      else if (i < n && (j >= m || L[i + 1][j] >= L[i][j + 1])) { out.push(['-', A[i]]); i++; }
+      else { out.push(['+', B[j]]); j++; }
+    }
+    const ch = out.map((o, k) => (o[0] !== '=' ? k : -1)).filter(k => k >= 0);
+    if (!ch.length) return '';
+    let s0 = 0, e0 = out.length;
+    if (out.length > 24) { s0 = Math.max(0, ch[0] - 6); e0 = Math.min(out.length, ch[ch.length - 1] + 7); }
+    let html = s0 > 0 ? '… ' : '';
+    for (let k = s0; k < e0;) {
+      const t = out[k][0], run = [];
+      while (k < e0 && out[k][0] === t) run.push(out[k++][1]);
+      const txt = esc(run.join(' '));
+      html += (t === '=' ? txt : t === '-' ? `<del>${txt}</del>` : `<ins>${txt}</ins>`) + ' ';
+    }
+    return html.trim() + (e0 < out.length ? ' …' : '');
+  }
+  const label = el => {
+    let s = el.tagName.toLowerCase();
+    if (el.id) s += '#' + el.id;
+    const cls = [...el.classList].slice(0, 2);
+    if (cls.length) s += '.' + cls.join('.');
+    return s;
+  };
+  const cssEsc = s => (window.CSS && CSS.escape ? CSS.escape(s) : s);
+  function selectorFor(el) {
+    if (el.id && document.querySelectorAll('#' + cssEsc(el.id)).length === 1) return '#' + cssEsc(el.id);
+    const parts = [];
+    for (let n = el; n && n !== document.documentElement; n = n.parentElement) {
+      let p = n.tagName.toLowerCase();
+      if (n.id) { parts.unshift('#' + cssEsc(n.id)); break; }
+      const cls = [...n.classList].slice(0, 2).map(cssEsc);
+      if (cls.length) p += '.' + cls.join('.');
+      const sib = n.parentElement ? [...n.parentElement.children].filter(c => c.tagName === n.tagName) : [];
+      if (sib.length > 1) p += `:nth-of-type(${sib.indexOf(n) + 1})`;
+      parts.unshift(p);
+      const sel = parts.join(' > ');
+      try { if (document.querySelectorAll(sel).length === 1) return sel; } catch {}
+      if (n === document.body) break;
+    }
+    return parts.join(' > ');
+  }
+  const STYLE_KEYS = ['font-size','font-weight','line-height','color','background-color','margin','padding','width','height','display'];
+  const stylesOf = el => { const cs = getComputedStyle(el); const o = {}; STYLE_KEYS.forEach(k => o[k] = cs.getPropertyValue(k)); return o; };
+  const clip = (s, n) => (s = (s || '').replace(/\s+/g, ' ').trim()).length > n ? s.slice(0, n - 1) + '…' : s;
+  const place = (box, el) => {
+    const r = el.getBoundingClientRect();
+    Object.assign(box.style, { display: 'block', left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' });
+  };
+
+  // ---------- state ----------
+  let modHeld = false, lastTarget = null, current = null, orig = null, origOuter = '', editing = false, imgInfo = null, imgPick = null;
+
+  // ---------- hover outline while Cmd is held ----------
+  function showHover() {
+    if (!on || !modHeld || !lastTarget || current) { hoverBox.style.display = 'none'; return; }
+    place(hoverBox, lastTarget);
+    hoverTag.textContent = label(lastTarget);
+  }
+  addEventListener('mousemove', e => {
+    if (isOurs(e)) { lastTarget = null; hoverBox.style.display = 'none'; return; }
+    lastTarget = e.target;
+    if (modOf(e) !== modHeld) modHeld = modOf(e);
+    showHover();
+  }, true);
+  addEventListener('keydown', e => { if (e.key === MODKEY) { modHeld = true; showHover(); } }, true);
+  addEventListener('keyup', e => { if (e.key === MODKEY) { modHeld = false; showHover(); } }, true);
+  addEventListener('blur', () => { modHeld = false; showHover(); });
+
+  // ---------- Cmd-click: swallow it entirely, select instead ----------
+  const swallow = e => {
+    if (!on || isOurs(e)) return;
+    // While text is being edited in place, plain clicks inside it only move the caret:
+    // no link navigation, no button action, no page handlers. Mousedown keeps its default
+    // so caret placement and word selection still work.
+    if (current && editing && !modOf(e) && e.composedPath().includes(current)) {
+      e.stopImmediatePropagation();
+      if (e.type === 'click' || e.type === 'auxclick') e.preventDefault();
+      return;
+    }
+    if (!modOf(e)) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    if (e.type === 'click') select(e.target);
+  };
+  ['pointerdown','mousedown','pointerup','mouseup','click','auxclick','dblclick'].forEach(t => addEventListener(t, swallow, true));
+
+  // ---------- popover ----------
+  function select(el) {
+    if (current) endEdit(false);
+    current = el;
+    orig = el.innerHTML;
+    origOuter = el.outerHTML;
+    hoverBox.style.display = 'none';
+    place(selBox, el);
+    popEl.textContent = label(el);
+    $('.pop .parent').disabled = !el.parentElement || el === document.body;
+    popTa.value = '';
+    popChange.style.display = 'none'; popChange.innerHTML = '';
+    imgRow.style.display = 'none'; iname.innerHTML = ''; imgPick = null; imgInfo = null;
+    const image = isImage(el);
+    editing = !image && isTextEl(el);
+    if (image) {
+      const r = el.getBoundingClientRect();
+      const src = el.tagName === 'IMG' ? (el.currentSrc || el.src) : new URL(bgUrl(el), location.href).href;
+      imgInfo = { src, shown: `${Math.round(r.width)} × ${Math.round(r.height)}`,
+                  natural: el.tagName === 'IMG' && el.naturalWidth ? `${el.naturalWidth} × ${el.naturalHeight}` : null };
+      thumb.style.backgroundImage = `url("${src}")`;
+      iname.innerHTML = `Now: <b>${esc(decodeURIComponent(src.split('/').pop()))}</b> · ${imgInfo.shown}`;
+      imgRow.style.display = 'flex';
+      popHint.textContent = 'Choose a new image, or add a note';
+    } else if (editing) {
+      el.dataset.clobberPrevCe = el.getAttribute('contenteditable') ?? '';
+      el.setAttribute('contenteditable', 'true');
+      el.addEventListener('input', onTextInput);
+      popHint.textContent = 'Edit text in place, or add a note';
+      el.dataset.clobberPrevOutline = el.style.outline; el.style.outline = 'none';
+      el.dataset.clobberPrevUs = el.style.userSelect; el.style.userSelect = 'text'; el.style.webkitUserSelect = 'text';
+    } else {
+      popHint.textContent = 'Enter to add · Esc to cancel';
+    }
+    pop.style.display = 'block';
+    positionPop();
+    setTimeout(() => {
+      if (editing) { el.focus(); const s = getSelection(); s.selectAllChildren(el); s.collapseToEnd(); }
+      else popTa.focus();
+    }, 0);
+  }
+  function onTextInput() {
+    const tmp = document.createElement('div'); tmp.innerHTML = orig;
+    const d = current && current.innerHTML !== orig ? diffHTML(tmp.textContent, current.innerText) : '';
+    popChange.innerHTML = d ? '<span class="lbl">Change to send</span>' + d : '';
+    popChange.style.display = d ? 'block' : 'none';
+    positionPop();
+  }
+  $('.pick').onclick = () => fileIn.click();
+  fileIn.onchange = () => {
+    const f = fileIn.files[0]; fileIn.value = '';
+    if (!f || !current) return;
+    const url = URL.createObjectURL(f);
+    if (!imgPick) imgPick = { origSrc: current.getAttribute('src'), origSrcset: current.getAttribute('srcset'), origBg: current.style.backgroundImage };
+    imgPick.file = { name: f.name, size: f.size, type: f.type, path: null };
+    imgPick.blob = f;
+    if (current.tagName === 'IMG') { current.removeAttribute('srcset'); current.src = url; }
+    else current.style.backgroundImage = `url("${url}")`;
+    thumb.style.backgroundImage = `url("${url}")`;
+    $('.pick').textContent = 'Choose another…';
+    iname.innerHTML = `New: <b>${esc(f.name)}</b> · ${kb(f.size)}` +
+      (SAVE_DIR ? `<br>Saved to <code>${esc(SAVE_DIR)}</code> when you add the note` : '');
+    positionPop(); popTa.focus();
+  };
+  function positionPop() {
+    if (!current) return;
+    place(selBox, current);
+    const r = current.getBoundingClientRect(), w = 300, h = pop.offsetHeight || 150;
+    let top = r.bottom + 10;
+    if (top + h > innerHeight - 8) top = Math.max(8, r.top - h - 10);
+    let left = Math.min(Math.max(8, r.left), innerWidth - w - 8);
+    pop.style.left = left + 'px'; pop.style.top = top + 'px';
+  }
+  function endEdit(keepText) {
+    const el = current;
+    if (!el) return;
+    if (editing) {
+      el.removeEventListener('input', onTextInput);
+      const prev = el.dataset.clobberPrevCe;
+      prev ? el.setAttribute('contenteditable', prev) : el.removeAttribute('contenteditable');
+      delete el.dataset.clobberPrevCe;
+      el.style.outline = el.dataset.clobberPrevOutline || ''; delete el.dataset.clobberPrevOutline;
+      el.style.userSelect = el.style.webkitUserSelect = el.dataset.clobberPrevUs || ''; delete el.dataset.clobberPrevUs;
+      if (!keepText) el.innerHTML = orig;
+    }
+    if (imgPick && !keepText) {
+      if (el.tagName === 'IMG') { imgPick.origSrc != null ? el.setAttribute('src', imgPick.origSrc) : el.removeAttribute('src');
+        if (imgPick.origSrcset != null) el.setAttribute('srcset', imgPick.origSrcset); }
+      else el.style.backgroundImage = imgPick.origBg;
+    }
+    imgPick = null; $('.pick').textContent = 'Choose image…';
+    current = null; editing = false;
+    pop.style.display = 'none'; selBox.style.display = 'none';
+  }
+  let committing = false;
+  async function commit() {
+    const el = current;
+    if (!el || committing) return;
+    if (imgPick && imgPick.blob && !imgPick.file.path) {
+      committing = true; $('.pop .save').textContent = 'Saving…';
+      imgPick.file.path = await saveImage(imgPick.blob);
+      committing = false; $('.pop .save').textContent = 'Add note';
+      if (current !== el) return;
+    }
+    const text = popTa.value.trim();
+    const changed = editing && el.innerHTML !== orig;
+    const tmp = document.createElement('div'); tmp.innerHTML = orig;
+    const before = tmp.innerText, after = el.innerText;
+    const image = imgPick && imgPick.file ? { ...imgInfo, file: { ...imgPick.file } } : null;
+    if (!text && !changed && !image) { endEdit(false); return; }
+    const sel = selectorFor(el), url = location.href.split('#')[0];
+    const prev = notes.find(n => n.url === url && n.selector === sel);
+    if (prev) {
+      if (changed) prev.change = { from: prev.change ? prev.change.from : before.trim(), to: after.trim() };
+      if (text) prev.note = prev.note ? prev.note + '. ' + text : text;
+      if (image) prev.image = image;
+      prev.width = innerWidth;
+      save(K.notes, notes); endEdit(true); renderPins(); renderTray(); return;
+    }
+    notes.push({
+      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      url: location.href.split('#')[0], path: location.pathname, title: document.title,
+      width: innerWidth, selector: selectorFor(el), label: label(el),
+      text: clip(changed ? before : el.innerText, 140),
+      html: clip(origOuter, 400),
+      styles: stylesOf(el),
+      note: text,
+      change: changed ? { from: before.trim(), to: after.trim() } : null,
+      image, img: imgInfo,
+      at: new Date().toISOString(),
+    });
+    save(K.notes, notes);
+    endEdit(true);
+    renderPins(); renderTray();
+  }
+  $('.pop .save').onclick = commit;
+  $('.pop .close').onclick = () => endEdit(false);
+  $('.pop .parent').onclick = () => { const p = current && current.parentElement; if (p) { endEdit(false); select(p); } };
+  // keys while the popover is open (works from the textarea and from in-place text editing)
+  addEventListener('keydown', e => {
+    if (!current) return;
+    const inTa = e.composedPath().includes(popTa);
+    if (editing && modOf(e) && e.key.toLowerCase() === 'a' && !inTa) { e.preventDefault(); getSelection().selectAllChildren(current); return; }
+    if (e.key === 'Escape') { e.preventDefault(); endEdit(false); }
+    else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); commit(); }
+    else if (e.key === 'ArrowUp' && (e.altKey || (!inTa && !editing))) { e.preventDefault(); $('.pop .parent').click(); }
+  }, true);
+
+  // ---------- pins ----------
+  function renderPins() {
+    pinsEl.innerHTML = '';
+    if (!on) return;
+    const here = location.href.split('#')[0];
+    notes.forEach((n, i) => {
+      if (n.url !== here) return;
+      let el; try { el = document.querySelector(n.selector); } catch {}
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      if (r.bottom < 0 || r.top > innerHeight) return;
+      const p = document.createElement('div');
+      p.className = 'pin'; p.textContent = i + 1; p.title = n.note || 'Text change';
+      p.style.left = r.left + 'px'; p.style.top = r.top + 'px';
+      p.onclick = () => { trayOpen = true; save(K.open, true); view = 'notes'; renderTray(); };
+      pinsEl.appendChild(p);
+    });
+  }
+  let raf = 0;
+  const reflow = () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => { renderPins(); positionPop(); if (!modHeld) hoverBox.style.display = 'none'; else showHover(); }); };
+  addEventListener('scroll', reflow, true);
+  addEventListener('resize', reflow);
+
+  // ---------- tray ----------
+  const pagesIn = list => [...new Set(list.map(n => n.url))];
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  function renderTray() {
+    const np = pagesIn(notes).length;
+    const count = on ? (notes.length ? `${plural(notes.length, 'note')} · ${plural(np, 'page')}` : 'No notes yet') : 'Off';
+    tray.className = 'tray' + (trayOpen && on ? '' : ' min');
+    let body = '';
+    if (trayOpen && on) {
+      body += `<div class="tbody"><div class="tabs">
+        <button class="btn ${view === 'notes' ? 'cur' : ''}" data-view="notes">Notes</button>
+        <button class="btn ${view === 'log' ? 'cur' : ''}" data-view="log">Log (${log.length})</button></div><div class="list">`;
+      if (view === 'notes') {
+        if (!notes.length) body += `<div class="empty">Hold <b>${MODLABEL}</b> and click anything to leave a note.<br>Text gets edited in place.<br>Plain clicks work as usual, so browse freely.</div>`;
+        pagesIn(notes).forEach(u => {
+          body += `<div class="page">${esc(new URL(u).pathname)}</div>`;
+          notes.forEach((n, i) => {
+            if (n.url !== u) return;
+            const main = n.change ? `“${esc(clip(n.change.from, 40))}” → “${esc(clip(n.change.to, 40))}”`
+              : n.image ? `Replace image → ${esc(n.image.file.name)}` : esc(n.note);
+            const sub = (n.change || n.image) && n.note ? esc(n.note) : esc(n.label) + ' · ' + n.width + 'px';
+            body += `<div class="item"><span class="n">${i + 1}</span><span class="t" data-go="${n.id}">${main}<small>${sub}</small></span><button class="x" data-del="${n.id}" title="Delete">✕</button></div>`;
+          });
+        });
       } else {
-        activate();
-      }
-      const editEls = document.querySelectorAll('[data-edit]');
-      sendResponse({ active, editableCount: editEls.length });
-    }
-    if (msg.action === 'get-status') {
-      const editEls = document.querySelectorAll('[data-edit]');
-      sendResponse({
-        active,
-        editableCount: editEls.length
-      });
-    }
-  });
-
-  // Support ?clobber=1 as manual debug override
-  const params = new URLSearchParams(location.search);
-  if (params.get('clobber') === '1') activate();
-
-  // Use hostname for http(s), full pathname for file:// (hostname is empty)
-  const storageKey = 'clobber-on:' + (location.protocol === 'file:'
-    ? 'file://' + location.pathname
-    : location.hostname);
-
-  function deactivate(){
-    active = false;
-    if (cleanupFn) cleanupFn();
-    cleanupFn = null;
-    chrome.storage.local.set({ [storageKey]: false });
-  }
-
-  function activate(){
-    if (active) return;
-    active = true;
-    chrome.storage.local.set({ [storageKey]: true });
-    cleanupFn = initClobber();
-  }
-
-  // Auto-activate if previously on for this domain/file
-  chrome.storage.local.get([storageKey], (result) => {
-    if (result[storageKey] === true) activate();
-  });
-
-  function initClobber(){
-    // ── config (defaults merged with user overrides) ────────────────
-    const CFG = Object.assign({
-      helperUrl: null,
-      backupDir: '.clobber-backups',
-      blockPaths: [],
-      blockSelectors: 'nav, footer',
-      suspiciousBytes: 5000,
-      suspiciousPct: 10,
-      entityMap: {
-        ' ': '&nbsp;',
-        '·': '&middot;',
-        '©': '&copy;',
-        '—': '&mdash;',
-        '–': '&ndash;'
-      }
-    }, window.CLOBBER_CONFIG || {});
-
-    // ── resolve this page's path ─────────────────────────────────────
-    // On http(s), pathname is relative to server root (e.g. /about/index.html → about/index.html).
-    // On file://, pathname is the full OS path — we use just the filename and expect
-    // the user to pick the containing directory as the project root.
-    function derivePath(){
-      const decoded = decodeURIComponent(location.pathname);
-      if (location.protocol === 'file:') {
-        return decoded.split('/').pop() || 'index.html';
-      }
-      return decoded.replace(/^\//, '') || 'index.html';
-    }
-    const FILE_PATH = derivePath();
-
-    for (const re of CFG.blockPaths) {
-      if (re && re.test && re.test(FILE_PATH)) return () => {};
-    }
-
-    // ── state ────────────────────────────────────────────────────────
-    let sourceDoc  = null;
-    let sourceText = '';
-    let initState  = 'idle';
-    let pairMap            = new WeakMap();
-    let positionMap        = new WeakMap();
-    const pendingPatches   = new Map();
-    const pendingDeletions = new Set();
-    const textChanges      = new Set();
-    const imageQueue       = new Map();
-    let editingEl     = null;
-    let rootDirHandle = null;
-
-    // ── HTML position scanner ────────────────────────────────────────
-    const VOID_TAGS = new Set([
-      'area','base','br','col','embed','hr','img','input',
-      'link','meta','param','source','track','wbr'
-    ]);
-    const RAW_TAGS = new Set(['script','style']);
-
-    function parseSourcePositions(src){
-      const out = [];
-      const stack = [];
-      let i = 0;
-      while (i < src.length) {
-        const lt = src.indexOf('<', i);
-        if (lt === -1) break;
-        if (src.startsWith('<!--', lt)) {
-          const end = src.indexOf('-->', lt + 4);
-          i = end === -1 ? src.length : end + 3;
-          continue;
-        }
-        if (src.startsWith('<!', lt)) {
-          const gt = src.indexOf('>', lt);
-          i = gt === -1 ? src.length : gt + 1;
-          continue;
-        }
-        if (src[lt+1] === '/') {
-          const gt = src.indexOf('>', lt);
-          if (gt === -1) break;
-          const name = src.slice(lt+2, gt).trim().toLowerCase();
-          for (let j = stack.length - 1; j >= 0; j--) {
-            if (stack[j].tag === name) {
-              stack[j].closeStart = lt;
-              stack[j].closeEnd   = gt + 1;
-              stack.length = j;
-              break;
-            }
-          }
-          i = gt + 1;
-          continue;
-        }
-        const gt = src.indexOf('>', lt);
-        if (gt === -1) break;
-        const head = src.slice(lt+1, gt);
-        const m = head.match(/^([a-zA-Z][a-zA-Z0-9]*)/);
-        if (!m) { i = gt + 1; continue; }
-        const tag = m[1].toLowerCase();
-        const selfClosing = head.endsWith('/') || VOID_TAGS.has(tag);
-        const info = {
-          tag,
-          openStart: lt,
-          openEnd: gt + 1,
-          closeStart: -1,
-          closeEnd: -1
-        };
-        out.push(info);
-        if (selfClosing) {
-          info.closeStart = info.openEnd;
-          info.closeEnd   = info.openEnd;
-          i = gt + 1;
-          continue;
-        }
-        if (RAW_TAGS.has(tag)) {
-          const closer = '</' + tag;
-          const lower = src.toLowerCase();
-          const close = lower.indexOf(closer, gt);
-          if (close === -1) { i = src.length; continue; }
-          const closeGt = src.indexOf('>', close);
-          info.closeStart = close;
-          info.closeEnd   = closeGt + 1;
-          i = closeGt + 1;
-          continue;
-        }
-        stack.push(info);
-        i = gt + 1;
-      }
-      return out;
-    }
-
-    function mapSourceToPositions(srcDoc, positions){
-      const map = new WeakMap();
-      const elements = [];
-      (function collect(node){
-        if (node.nodeType === 1) {
-          elements.push(node);
-          for (const c of node.childNodes) collect(c);
-        }
-      })(srcDoc.documentElement);
-
-      if (elements.length === positions.length) {
-        for (let i = 0; i < elements.length; i++) map.set(elements[i], positions[i]);
-        return map;
-      }
-      let ei = 0, pi = 0;
-      while (ei < elements.length && pi < positions.length) {
-        if (elements[ei].tagName.toLowerCase() === positions[pi].tag) {
-          map.set(elements[ei], positions[pi]);
-          ei++; pi++;
-        } else if (elements[ei].tagName.toLowerCase() === 'tbody') {
-          ei++;
-        } else {
-          pi++;
-        }
-      }
-      return map;
-    }
-
-    function preserveEntities(html){
-      let out = html;
-      for (const [ch, ent] of Object.entries(CFG.entityMap)) {
-        out = out.split(ch).join(ent);
-      }
-      return out;
-    }
-
-    // ── styles (theme via CSS vars on :root) ────────────────────────
-    const css = `
-      :root {
-        --clobber-bg:     #222;
-        --clobber-fg:     #faf4e6;
-        --clobber-accent: #faf4e6;
-        --clobber-hair:   rgba(250,244,230,0.18);
-        --clobber-dim:    rgba(250,244,230,0.42);
-        --clobber-mono:   ui-monospace, 'JetBrains Mono', SFMono-Regular, Menlo, monospace;
-      }
-      .clobber-banner{position:fixed;top:14px;right:14px;z-index:9999;display:none;
-        align-items:center;gap:10px;padding:10px 14px;
-        background:color-mix(in srgb, var(--clobber-bg) 92%, transparent);
-        backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
-        border:1px solid var(--clobber-hair);border-radius:10px;
-        font-family:var(--clobber-mono);font-size:11px;
-        text-transform:uppercase;letter-spacing:0.06em;color:var(--clobber-fg)}
-      body.clobber-dirty .clobber-banner{display:flex}
-      .clobber-banner .clobber-dot{width:7px;height:7px;border-radius:50%;
-        background:var(--clobber-accent);box-shadow:0 0 8px color-mix(in srgb, var(--clobber-accent) 60%, transparent)}
-      .clobber-banner button{background:transparent;color:var(--clobber-dim);
-        border:1px solid var(--clobber-hair);border-radius:6px;
-        padding:6px 10px;font-family:inherit;font-size:10px;
-        letter-spacing:0.06em;text-transform:uppercase;cursor:pointer;
-        transition:color .15s,border-color .15s,background .15s}
-      .clobber-banner button:hover{color:var(--clobber-fg);border-color:var(--clobber-accent)}
-      .clobber-banner button.clobber-primary{color:var(--clobber-bg);background:var(--clobber-accent);border-color:var(--clobber-accent)}
-      .clobber-banner button.clobber-primary:hover{filter:brightness(1.08)}
-      .clobber-banner .clobber-sep{width:1px;height:16px;background:var(--clobber-hair)}
-      .clobber-banner .clobber-count{color:var(--clobber-dim)}
-
-      body.clobber-cmd [data-edit]:not(img):hover{outline:1px dashed var(--clobber-dim);outline-offset:4px;cursor:text}
-      body.clobber-cmd img[data-edit]:hover{outline:1px dashed var(--clobber-accent);cursor:copy}
-      [contenteditable="true"]{outline:1px solid var(--clobber-accent) !important;
-        outline-offset:4px;cursor:text;
-        background:color-mix(in srgb, var(--clobber-accent) 4%, transparent)}
-
-      .clobber-done-pill{position:absolute;z-index:9998;transform:translateY(-100%);
-        margin-top:-6px;padding:5px 9px;background:var(--clobber-accent);color:var(--clobber-bg);
-        border-radius:6px;font-family:var(--clobber-mono);font-size:10px;
-        letter-spacing:0.06em;text-transform:uppercase;cursor:pointer;
-        box-shadow:0 4px 12px rgba(0,0,0,0.3)}
-      .clobber-done-pill:hover{filter:brightness(1.08)}
-
-      .clobber-toast{position:fixed;bottom:24px;left:50%;
-        transform:translateX(-50%) translateY(20px);z-index:10000;
-        padding:12px 18px;background:var(--clobber-accent);color:var(--clobber-bg);border-radius:8px;
-        font-family:var(--clobber-mono);font-size:11px;
-        letter-spacing:0.06em;text-transform:uppercase;opacity:0;
-        transition:opacity .2s,transform .2s;
-        box-shadow:0 6px 20px rgba(0,0,0,0.4);pointer-events:none;
-        max-width:80vw;text-align:center}
-      .clobber-toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
-      .clobber-toast.warn{background:#ffb38a;color:#3a1a0a}
-    `;
-    const styleEl = document.createElement('style');
-    styleEl.setAttribute('data-clobber-style','');
-    styleEl.textContent = css;
-    document.head.appendChild(styleEl);
-
-    // ── banner ───────────────────────────────────────────────────────
-    const banner = document.createElement('div');
-    banner.className = 'clobber-banner';
-    banner.setAttribute('data-clobber-ui','');
-    banner.innerHTML =
-      '<span class="clobber-dot"></span>'+
-      '<span class="clobber-count" data-clobber-count>clobber</span>'+
-      '<span class="clobber-sep"></span>'+
-      '<button class="clobber-primary" data-act="save">Save</button>'+
-      '<button data-act="discard">Discard</button>';
-    document.body.appendChild(banner);
-    const countEl = banner.querySelector('[data-clobber-count]');
-
-    // Deploy button: added dynamically if hook URL is configured
-    let deployBtn = null;
-    chrome.storage.local.get(['clobber-deploy-hook'], (result) => {
-      const hookUrl = result['clobber-deploy-hook'];
-      if (hookUrl) {
-        addDeployButton(hookUrl);
-      }
-    });
-
-    function addDeployButton(hookUrl){
-      if (deployBtn) return;
-      const sep = document.createElement('span');
-      sep.className = 'clobber-sep';
-      banner.appendChild(sep);
-      deployBtn = document.createElement('button');
-      deployBtn.setAttribute('data-act', 'deploy');
-      deployBtn.textContent = 'Deploy';
-      banner.appendChild(deployBtn);
-      deployBtn._hookUrl = hookUrl;
-    }
-
-    banner.addEventListener('click', e => {
-      const b = e.target.closest('button'); if (!b) return;
-      if (b.dataset.act === 'save')    save();
-      else if (b.dataset.act === 'discard') discard();
-      else if (b.dataset.act === 'deploy') deploy();
-    });
-
-    // ── file input (lazy, for image replace) ─────────────────────────
-    const fileInput = document.createElement('input');
-    fileInput.type = 'file';
-    fileInput.accept = 'image/*';
-    fileInput.style.display = 'none';
-    fileInput.setAttribute('data-clobber-ui','');
-    document.body.appendChild(fileInput);
-    let pendingImg = null;
-    fileInput.addEventListener('change', () => {
-      const file = fileInput.files && fileInput.files[0];
-      if (!file || !pendingImg) return;
-      onImagePicked(pendingImg, file);
-      pendingImg = null;
-    });
-
-    // ── helpers ──────────────────────────────────────────────────────
-    function toast(msg, level){
-      const t = document.createElement('div');
-      t.className = 'clobber-toast' + (level === 'warn' ? ' warn' : '');
-      t.setAttribute('data-clobber-ui','');
-      t.textContent = msg;
-      document.body.appendChild(t);
-      requestAnimationFrame(() => t.classList.add('show'));
-      setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 300); }, 2600);
-    }
-    function updateDirty(){
-      const n = textChanges.size + imageQueue.size + pendingDeletions.size;
-      countEl.textContent = n ? (n + ' change' + (n>1?'s':'')) : 'clobber';
-      document.body.classList.toggle('clobber-dirty', n > 0);
-      // Update badge via service worker (callback suppresses lastError noise)
-      chrome.runtime.sendMessage({ action: 'update-badge', count: n }, () => {
-        if (chrome.runtime.lastError) { /* service worker may be inactive */ }
-      });
-    }
-    function hasChanges(){
-      return textChanges.size + imageQueue.size + pendingDeletions.size > 0;
-    }
-    function isUiNode(el){
-      return !!(el && el.closest && el.closest('.clobber-banner,.clobber-toast,.clobber-done-pill,[data-clobber-ui]'));
-    }
-    function isOutOfScope(el){
-      if (!CFG.blockSelectors) return false;
-      return !!(el && el.closest && el.closest(CFG.blockSelectors));
-    }
-    function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
-
-    // ── source load + pairing ────────────────────────────────────────
-    async function loadSource(){
-      if (initState === 'ready')   return;
-      if (initState === 'loading') { while (initState === 'loading') await sleep(40); return; }
-      initState = 'loading';
-      try {
-        let html = null;
-        // Direct fetch works on http(s):// but not file:// (CORS blocks it)
-        if (location.protocol !== 'file:') {
-          try {
-            const res = await fetch(location.href, { cache:'no-store' });
-            if (res.ok) html = await res.text();
-          } catch(_){}
-        }
-        // For file:// (and fetch failures), fall through to FS Access API
-        if (!html) {
-          let root = await ensureRoot();
-          try {
-            const fh = await fileHandleAt(root, FILE_PATH, false);
-            const file = await fh.getFile();
-            html = await file.text();
-          } catch (fsErr) {
-            // File not found in stored directory — clear it and ask user to re-pick
-            console.warn('[clobber] file not found in stored folder, re-picking:', fsErr.message);
-            rootDirHandle = null;
-            try { await idbOp('delete', HKEY); } catch(_){}
-            root = await ensureRoot();
-            const fh = await fileHandleAt(root, FILE_PATH, false);
-            const file = await fh.getFile();
-            html = await file.text();
-          }
-        }
-        sourceText = html;
-        sourceDoc  = new DOMParser().parseFromString(html, 'text/html');
-        pairMap     = new WeakMap();
-        positionMap = mapSourceToPositions(sourceDoc, parseSourcePositions(html));
-        pendingPatches.clear();
-        pendingDeletions.clear();
-        pairTrees(sourceDoc.body, document.body);
-        markEditables();
-        initState = 'ready';
-        console.log('[clobber] ready · ' + FILE_PATH + ' · pairs: ' + countPaired());
-      } catch (err) {
-        initState = 'error';
-        console.error('[clobber] init failed:', err);
-        toast('Clobber init failed','warn');
-      }
-    }
-    // On http(s), eagerly fetch source (no user gesture needed).
-    // On file://, defer to first Cmd-click — showDirectoryPicker requires a gesture.
-    if (location.protocol !== 'file:') loadSource();
-
-    function pairTrees(s, l){
-      if (!s || !l || s.nodeType !== 1 || l.nodeType !== 1) return;
-      if (s.tagName !== l.tagName) return;
-      pairMap.set(l, s);
-      const sc = s.children, lc = l.children;
-      const n = Math.min(sc.length, lc.length);
-      for (let i = 0; i < n; i++) {
-        if (sc[i].tagName === lc[i].tagName) pairTrees(sc[i], lc[i]);
-        else break;
-      }
-    }
-    function countPaired(){
-      let n = 0;
-      document.querySelectorAll('*').forEach(el => { if (pairMap.has(el)) n++; });
-      return n;
-    }
-
-    function markEditables(){
-      document.querySelectorAll('[data-edit]').forEach(el => {
-        if (isOutOfScope(el) || isUiNode(el)) return;
-        if (!pairMap.has(el)) return;
-      });
-    }
-
-    function nearestEditEl(el){
-      let cur = el;
-      while (cur && cur !== document.body) {
-        if (cur.nodeType === 1 && cur.hasAttribute && cur.hasAttribute('data-edit') && pairMap.has(cur)) return cur;
-        cur = cur.parentElement;
-      }
-      return null;
-    }
-
-    // ── Cmd-key hover hints ──────────────────────────────────────────
-    function setCmd(on){ document.body.classList.toggle('clobber-cmd', !!on); }
-    function onKeyDown(e){ if (e.key==='Meta'||e.key==='Control') setCmd(true); }
-    function onKeyUp(e){ if (e.key==='Meta'||e.key==='Control') setCmd(false); }
-    function onBlur(){ setCmd(false); }
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    window.addEventListener('blur', onBlur);
-
-    // ── click handler ────────────────────────────────────────────────
-    function onClick(e){
-      if (isUiNode(e.target)) return;
-      if (!(e.metaKey || e.ctrlKey)) return;
-      if (isOutOfScope(e.target)) return;
-
-      if (initState !== 'ready') {
-        e.preventDefault(); e.stopPropagation();
-        toast('Setting up Clobber…');
-        loadSource().then(() => {
-          if (initState !== 'ready') { toast('Init failed','warn'); return; }
-          toast('Ready — Cmd-click again to edit');
-        });
-        return;
-      }
-
-      // Image with data-edit: check directly
-      if (e.target.tagName === 'IMG' && e.target.hasAttribute('data-edit') && pairMap.has(e.target)) {
-        e.preventDefault(); e.stopPropagation();
-        if (e.shiftKey) deleteImage(e.target);
-        else            startImgReplace(e.target);
-        return;
-      }
-
-      // Text element with data-edit (or nearest ancestor)
-      const editEl = nearestEditEl(e.target);
-      if (editEl) {
-        if (editEl.tagName === 'IMG') {
-          e.preventDefault(); e.stopPropagation();
-          if (e.shiftKey) deleteImage(editEl);
-          else            startImgReplace(editEl);
-        } else {
-          e.preventDefault(); e.stopPropagation();
-          startEdit(editEl);
-        }
-      }
-    }
-    document.addEventListener('click', onClick, true);
-
-    function onMouseDown(e){
-      if (!editingEl) return;
-      if (editingEl.contains(e.target)) return;
-      if (isUiNode(e.target)) return;
-      commitCurrentEdit();
-    }
-    document.addEventListener('mousedown', onMouseDown, true);
-
-    function onKeyDownDoc(e){
-      if (e.key === 'Escape' && editingEl) commitCurrentEdit();
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's' && hasChanges()) {
-        e.preventDefault(); save();
-      }
-    }
-    document.addEventListener('keydown', onKeyDownDoc);
-
-    // ── inline text edit ─────────────────────────────────────────────
-    function startEdit(liveEl){
-      commitCurrentEdit();
-      editingEl = liveEl;
-      liveEl.setAttribute('contenteditable','true');
-      liveEl.focus();
-      const sel = window.getSelection();
-      const range = document.createRange();
-      range.selectNodeContents(liveEl);
-      range.collapse(false);
-      sel.removeAllRanges(); sel.addRange(range);
-
-      const pill = document.createElement('div');
-      pill.className = 'clobber-done-pill';
-      pill.textContent = 'Done';
-      pill.setAttribute('data-clobber-ui','');
-      pill.addEventListener('mousedown', ev => { ev.preventDefault(); commitCurrentEdit(); });
-      document.body.appendChild(pill);
-      liveEl._clobberPill = pill;
-      liveEl._clobberReposition = () => {
-        const r = liveEl.getBoundingClientRect();
-        pill.style.left = (window.scrollX + r.left) + 'px';
-        pill.style.top  = (window.scrollY + r.top)  + 'px';
-      };
-      liveEl._clobberReposition();
-      window.addEventListener('scroll', liveEl._clobberReposition, { passive:true });
-      window.addEventListener('resize', liveEl._clobberReposition);
-    }
-    function commitCurrentEdit(){
-      if (!editingEl) return;
-      editingEl.removeAttribute('contenteditable');
-      const sourceEl = pairMap.get(editingEl);
-      const pos = sourceEl ? positionMap.get(sourceEl) : null;
-      if (sourceEl && pos && pos.closeStart >= 0) {
-        pendingPatches.set(sourceEl, {
-          pos,
-          newInner: preserveEntities(editingEl.innerHTML)
+        if (!log.length) body += `<div class="empty">Copied batches appear here. The last 3 are kept.</div>`;
+        log.forEach((b, i) => {
+          const d = new Date(b.at);
+          body += `<div class="item"><span class="t">${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}, ${d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}<small>${plural(b.count, 'note')} · ${plural(b.pages, 'page')}</small></span><button class="btn" data-recopy="${i}">Copy again</button></div>`;
         });
       }
-      textChanges.add(editingEl);
-      if (editingEl._clobberPill) editingEl._clobberPill.remove();
-      if (editingEl._clobberReposition) {
-        window.removeEventListener('scroll', editingEl._clobberReposition);
-        window.removeEventListener('resize', editingEl._clobberReposition);
-      }
-      editingEl = null;
-      updateDirty();
+      body += `</div></div>`;
+      if (view === 'notes') body += `<div class="actions"><button class="btn primary" data-act="copy" ${notes.length ? '' : 'disabled'}>Copy summary</button><button class="btn" data-act="clear" ${notes.length ? '' : 'disabled'}>Clear</button></div>`;
     }
-
-    // ── image replace ────────────────────────────────────────────────
-    function startImgReplace(liveImg){
-      pendingImg = liveImg;
-      fileInput.value = '';
-      fileInput.click();
-    }
-    function onImagePicked(liveImg, file){
-      const blobUrl = URL.createObjectURL(file);
-      const sourceImg = pairMap.get(liveImg) || null;
-      const originalSrc = liveImg.dataset.clobberOrigSrc
-                       || (sourceImg && sourceImg.getAttribute('src'))
-                       || liveImg.getAttribute('src');
-      const filename = originalSrc.split('?')[0].split('/').pop();
-      const oldW = liveImg.naturalWidth, oldH = liveImg.naturalHeight;
-      const probe = new Image();
-      probe.onload = () => {
-        liveImg.dataset.clobberOrigSrc = originalSrc;
-        liveImg.src = blobUrl;
-        imageQueue.set(blobUrl, { file, originalSrc, sourceImg, filename });
-        updateDirty();
-        if (oldW && oldH) {
-          const oldAR = oldW/oldH, newAR = probe.width/probe.height;
-          if (Math.abs(oldAR - newAR) / oldAR > 0.05) toast('Queued · aspect ratio differs','warn');
-          else toast('Queued · ' + filename);
-        } else {
-          toast('Queued · ' + filename);
-        }
-      };
-      probe.src = blobUrl;
-    }
-
-    // ── image delete ─────────────────────────────────────────────────
-    function deleteImage(liveImg){
-      const sourceImg = pairMap.get(liveImg);
-      if (!sourceImg) return;
-      if (!confirm('Remove this image from the page?\n\nThe file on disk is left alone — only the <img> tag is removed. Use Discard to undo.')) return;
-
-      pendingDeletions.add(sourceImg);
-
-      for (const [blobUrl, q] of imageQueue.entries()) {
-        if (q.sourceImg === sourceImg) {
-          URL.revokeObjectURL(blobUrl);
-          imageQueue.delete(blobUrl);
-          if (liveImg.dataset.clobberOrigSrc) liveImg.src = liveImg.dataset.clobberOrigSrc;
-        }
-      }
-
-      liveImg.dataset.clobberDeleted = '1';
-      liveImg.style.display = 'none';
-      updateDirty();
-      toast('Image removed');
-    }
-
-    // ── image path resolution ────────────────────────────────────────
-    function pageDir(){ return FILE_PATH.split('/').slice(0,-1).join('/'); }
-    function resolveImgPath(originalSrc, file){
-      // External URLs → save locally using just the filename in an images/ dir
-      if (/^https?:\/\//.test(originalSrc) || originalSrc.startsWith('//')) {
-        let name = originalSrc.split('?')[0].split('/').pop() || 'image.png';
-        // If URL has no extension, derive from MIME type or default to .jpg
-        if (!name.includes('.')) {
-          const ext = file && file.type ? ('.' + file.type.split('/').pop().replace('jpeg','jpg')) : '.jpg';
-          name += ext;
-        }
-        const d = pageDir();
-        return d ? d + '/images/' + name : 'images/' + name;
-      }
-      if (originalSrc.startsWith('/'))      return originalSrc.slice(1);
-      if (originalSrc.startsWith('../../')) return originalSrc.replace(/^\.\.\/\.\.\//,'');
-      if (originalSrc.startsWith('../'))    return originalSrc.replace(/^\.\.\//,'');
-      const d = pageDir();
-      return d ? d + '/' + originalSrc : originalSrc;
-    }
-    // Check if source points externally (needs src attribute update after save)
-    function isExternalSrc(src){
-      return /^(https?:)?\/\//.test(src);
-    }
-
-    // ── build patched HTML ───────────────────────────────────────────
-    function buildPatchedHTML(){
-      commitCurrentEdit();
-      if (!sourceText) throw new Error('source not loaded');
-      if (pendingPatches.size === 0 && pendingDeletions.size === 0) return sourceText;
-
-      const ops = [];
-      for (const p of pendingPatches.values()) {
-        if (!p.pos || p.pos.closeStart < p.pos.openEnd) continue;
-        ops.push({ start: p.pos.openEnd, end: p.pos.closeStart, text: p.newInner });
-      }
-      for (const sourceEl of pendingDeletions) {
-        const pos = positionMap.get(sourceEl);
-        if (!pos) continue;
-        const rangeEnd = pos.closeEnd > pos.openEnd ? pos.closeEnd : pos.openEnd;
-        let rangeStart = pos.openStart;
-        while (rangeStart > 0 && (sourceText[rangeStart-1] === ' ' || sourceText[rangeStart-1] === '\t')) rangeStart--;
-        if (rangeStart > 0 && sourceText[rangeStart-1] === '\n') rangeStart--;
-        ops.push({ start: rangeStart, end: rangeEnd, text: '' });
-      }
-      if (ops.length === 0) return sourceText;
-      ops.sort((a, b) => b.start - a.start);
-      let out = sourceText;
-      for (const op of ops) {
-        out = out.slice(0, op.start) + op.text + out.slice(op.end);
-      }
-      return out;
-    }
-
-    // ── sanity check ─────────────────────────────────────────────────
-    function sanityOk(oldText, newText){
-      const oldLen = oldText.length, newLen = newText.length;
-      const dBytes = Math.abs(newLen - oldLen);
-      const dPct   = (dBytes / Math.max(oldLen, 1)) * 100;
-      if (dBytes > CFG.suspiciousBytes || dPct > CFG.suspiciousPct) {
-        return { ok:false, reason: 'Δ ' + dBytes + ' bytes (' + dPct.toFixed(1) + '%)' };
-      }
-      const oldLines = oldText.split('\n').length;
-      const newLines = newText.split('\n').length;
-      if (Math.abs(newLines - oldLines) > 50) {
-        return { ok:false, reason: 'line count Δ ' + Math.abs(newLines - oldLines) };
-      }
-      return { ok:true };
-    }
-
-    // ── deploy ───────────────────────────────────────────────────────
-    function deploy(){
-      const hookUrl = deployBtn && deployBtn._hookUrl;
-      if (!hookUrl) { toast('No deploy hook configured','warn'); return; }
-      chrome.runtime.sendMessage({ action: 'deploy', hookUrl }, (response) => {
-        if (chrome.runtime.lastError) { toast('Deploy failed: extension error','warn'); return; }
-        if (response && response.ok) toast('Deployed');
-        else toast('Deploy failed' + (response && response.error ? ': ' + response.error : ''),'warn');
-      });
-    }
-
-    // ── save ─────────────────────────────────────────────────────────
-    async function save(){
-      if (!hasChanges()) { toast('No changes to save'); return; }
-      if (initState !== 'ready') { toast('Clobber not ready yet','warn'); return; }
-
-      const newHtml = buildPatchedHTML();
-      const check = sanityOk(sourceText, newHtml);
-      if (!check.ok) {
-        if (!confirm('Sanity check failed: ' + check.reason +
-                     '\n\nThis usually means a bug. Save anyway?')) {
-          toast('Aborted by sanity check','warn'); return;
-        }
-      }
-
-      // 1) File System Access API
-      if (typeof window.showDirectoryPicker === 'function') {
-        try {
-          const root = await ensureRoot();
-
-          // If any replaced images had external URLs, rewrite src to local paths
-          let htmlToWrite = newHtml;
-          for (const q of imageQueue.values()) {
-            if (isExternalSrc(q.originalSrc)) {
-              const localPath = resolveImgPath(q.originalSrc, q.file);
-              htmlToWrite = htmlToWrite.split(q.originalSrc).join(localPath);
-            }
-          }
-
-          // Backup must finish reading before we overwrite the same file
-          await backupFile(root, FILE_PATH);
-          await writeFile(root, FILE_PATH, htmlToWrite);
-
-          // Write replacement images individually (don't let one failure kill the rest)
-          let imgFails = 0;
-          for (const q of imageQueue.values()) {
-            try {
-              const buf = await q.file.arrayBuffer();
-              const target = resolveImgPath(q.originalSrc, q.file);
-              backupFile(root, target).catch(()=>{});
-              await writeFile(root, target, buf);
-            } catch (imgErr) {
-              imgFails++;
-              console.warn('[clobber] image write failed:', q.originalSrc, imgErr.message);
-            }
-          }
-          if (imgFails > 0) {
-            toast('Saved HTML · ' + imgFails + ' image(s) failed','warn');
-          } else {
-            toast('Saved · ' + FILE_PATH.split('/').pop());
-          }
-          // Defer heavy re-parse so toast renders immediately
-          // Use htmlToWrite (which may have updated src attrs) as the new baseline
-          setTimeout(() => afterSave(htmlToWrite), 0);
-          return;
-        } catch (err) {
-          if (err && err.name === 'AbortError') { toast('Cancelled','warn'); return; }
-          console.warn('[clobber] FS Access failed:', err);
-        }
-      }
-
-      // 2) Optional helper
-      if (CFG.helperUrl) {
-        const images = [];
-        for (const q of imageQueue.values()) {
-          images.push({
-            targetPath: resolveImgPath(q.originalSrc, q.file),
-            filename:   q.filename,
-            dataUrl:    await fileToDataUrl(q.file)
-          });
-        }
-        try {
-          const res = await fetch(CFG.helperUrl + '/save', {
-            method: 'POST',
-            headers: { 'Content-Type':'application/json' },
-            body: JSON.stringify({ filePath: FILE_PATH, html: newHtml, images })
-          });
-          if (!res.ok) throw new Error('helper ' + res.status);
-          const r = await res.json().catch(() => ({}));
-          toast('Saved · ' + (r.wrote || FILE_PATH.split('/').pop()));
-          setTimeout(() => afterSave(newHtml), 0);
-          return;
-        } catch (err) {
-          console.warn('[clobber] helper unavailable:', err.message);
-        }
-      }
-
-      // 3) Download fallback
-      download(new Blob([newHtml], { type:'text/html' }), FILE_PATH.split('/').pop());
-      for (const q of imageQueue.values()) download(q.file, q.filename);
-      toast('Downloaded files','warn');
-      setTimeout(() => afterSave(newHtml), 0);
-    }
-
-    function afterSave(newHtml){
-      sourceText = newHtml;
-      sourceDoc  = new DOMParser().parseFromString(newHtml, 'text/html');
-      pairMap     = new WeakMap();
-      positionMap = mapSourceToPositions(sourceDoc, parseSourcePositions(newHtml));
-      pendingPatches.clear();
-      pendingDeletions.clear();
-      pairTrees(sourceDoc.body, document.body);
-      textChanges.clear();
-      imageQueue.forEach((q, b) => URL.revokeObjectURL(b));
-      imageQueue.clear();
-      updateDirty();
-    }
-
-    function discard(){
-      if (!hasChanges()) return;
-      if (!confirm('Discard all changes and reload the page?')) return;
-      location.reload();
-    }
-
-    // ── File System Access plumbing ──────────────────────────────────
-    const HDB = 'clobber-fs', HSTORE = 'h', HKEY = 'root';
-    function idbOp(method, ...args){
-      return new Promise((resolve, reject) => {
-        const req = indexedDB.open(HDB, 1);
-        req.onupgradeneeded = () => req.result.createObjectStore(HSTORE);
-        req.onerror = () => reject(req.error);
-        req.onsuccess = () => {
-          const db = req.result;
-          const tx = db.transaction(HSTORE, method === 'get' ? 'readonly' : 'readwrite');
-          const op = tx.objectStore(HSTORE)[method](...args);
-          op.onsuccess = () => resolve(op.result);
-          op.onerror   = () => reject(op.error);
-        };
-      });
-    }
-    async function verifyRW(handle){
-      if (!handle || !handle.queryPermission) return false;
-      if ((await handle.queryPermission({ mode:'readwrite' })) === 'granted') return true;
-      if ((await handle.requestPermission({ mode:'readwrite' })) === 'granted') return true;
-      return false;
-    }
-    async function ensureRoot(){
-      if (rootDirHandle && await verifyRW(rootDirHandle)) return rootDirHandle;
-      try {
-        const stored = await idbOp('get', HKEY);
-        if (stored && await verifyRW(stored)) { rootDirHandle = stored; return rootDirHandle; }
-      } catch(_){}
-      const ok = confirm(
-        'Clobber needs access to your project folder.\n\n' +
-        'Choose the folder that contains "' + FILE_PATH + '" and any images you want to replace.\n\n' +
-        'Clobber will read and write files in this folder. A file picker will open next.'
-      );
-      if (!ok) throw new DOMException('User cancelled folder picker', 'AbortError');
-      rootDirHandle = await window.showDirectoryPicker({
-        id: 'clobber-root', mode: 'readwrite', startIn: 'documents'
-      });
-      try { await idbOp('put', rootDirHandle, HKEY); } catch(_){}
-      // Report folder name to storage for popup display
-      chrome.storage.local.set({ 'clobber-folder': rootDirHandle.name });
-      return rootDirHandle;
-    }
-    async function fileHandleAt(root, relPath, create){
-      const parts = relPath.split('/').filter(Boolean);
-      const filename = parts.pop();
-      let dir = root;
-      for (const p of parts) dir = await dir.getDirectoryHandle(p, { create: !!create });
-      return await dir.getFileHandle(filename, { create: !!create });
-    }
-    async function writeFile(root, relPath, body){
-      const fh = await fileHandleAt(root, relPath, true);
-      const w = await fh.createWritable();
-      await w.write(body);
-      await w.close();
-    }
-    async function backupFile(root, relPath){
-      try {
-        const fh = await fileHandleAt(root, relPath, false);
-        const file = await fh.getFile();
-        const buf = await file.arrayBuffer();
-        const base = relPath.split('/').pop();
-        const dot = base.lastIndexOf('.');
-        const stem = dot > 0 ? base.slice(0, dot) : base;
-        const ext  = dot > 0 ? base.slice(dot)    : '';
-        const ts   = new Date().toISOString().replace(/[-:T]/g,'').slice(0,15);
-        const backupDir = await root.getDirectoryHandle(CFG.backupDir, { create:true });
-        const bh = await backupDir.getFileHandle(stem + '.' + ts + ext, { create:true });
-        const w = await bh.createWritable();
-        await w.write(buf);
-        await w.close();
-      } catch (err) {
-        if (err && err.name !== 'NotFoundError') {
-          console.warn('[clobber] backup skipped for', relPath, err.message);
-        }
-      }
-    }
-    function fileToDataUrl(file){
-      return new Promise(res => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(file); });
-    }
-    function download(blob, name){
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = name;
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-    }
-
-    // ── cleanup function (returned to deactivate) ────────────────────
-    return function cleanup(){
-      banner.remove();
-      styleEl.remove();
-      fileInput.remove();
-      document.body.classList.remove('clobber-dirty', 'clobber-cmd');
-      document.removeEventListener('click', onClick, true);
-      document.removeEventListener('mousedown', onMouseDown, true);
-      document.removeEventListener('keydown', onKeyDownDoc);
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-      window.removeEventListener('blur', onBlur);
-      if (editingEl) commitCurrentEdit();
-      document.querySelectorAll('.clobber-done-pill,.clobber-toast').forEach(el => el.remove());
-      chrome.runtime.sendMessage({ action: 'update-badge', count: 0 }, () => {
-        if (chrome.runtime.lastError) { /* ok */ }
-      });
-    };
+    tray.innerHTML = `<div class="thead"><span class="logo">Clobber</span><span class="count">${count}</span><span class="switch ${on ? 'on' : ''}" title="Edit mode"></span></div>${body}`;
   }
+  tray.addEventListener('click', e => {
+    const t = e.target.closest('[data-view],[data-del],[data-go],[data-act],[data-recopy],.switch,.thead');
+    if (!t) return;
+    if (t.classList.contains('switch')) { setOn(!on, true); return; }
+    if (t.dataset.view) { view = t.dataset.view; renderTray(); return; }
+    if (t.dataset.del) { notes = notes.filter(n => n.id !== t.dataset.del); save(K.notes, notes); renderPins(); renderTray(); return; }
+    if (t.dataset.go) {
+      const n = notes.find(x => x.id === t.dataset.go);
+      if (n.url !== location.href.split('#')[0]) { location.href = n.url; return; }
+      const el = document.querySelector(n.selector);
+      if (el) { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); setTimeout(() => { renderPins(); const idx = notes.indexOf(n) + 1; [...pinsEl.children].find(p => p.textContent == idx)?.classList.add('flash'); }, 500); }
+      return;
+    }
+    if (t.dataset.recopy) { copy(log[+t.dataset.recopy].md).then(() => toast('Copied again')); return; }
+    if (t.dataset.act === 'copy') { copySummary(); return; }
+    if (t.dataset.act === 'clear') { if (confirm(`Clear ${plural(notes.length, 'note')}?`)) { notes = []; save(K.notes, notes); renderPins(); renderTray(); } return; }
+    if (t.classList.contains('thead') && on) { trayOpen = !trayOpen; save(K.open, trayOpen); renderTray(); }
+  });
 
+  // ---------- summary ----------
+  function buildSummary(list) {
+    const pages = pagesIn(list);
+    let md = `# Website changes: ${plural(list.length, 'note')} on ${plural(pages.length, 'page')}\n\n` +
+      `Apply these changes to the site's source code. Each note gives the page, the element (CSS selector, its text and HTML as rendered) and what should change. ` +
+      `Find the element in the source by its text and selector; it may come from a template or data, not literal HTML. ` +
+      `The viewport width tells you which screen size the note was made at.\n`;
+    pages.forEach(u => {
+      const first = list.find(n => n.url === u);
+      md += `\n## ${new URL(u).pathname}  ·  ${first.title}\n${u}\n`;
+      list.forEach((n, i) => {
+        if (n.url !== u) return;
+        md += `\n### ${i + 1}. ${n.change ? 'Change text' : n.image ? 'Replace image' : n.note}\n`;
+        if (n.change) md += `- From: "${n.change.from}"\n- To: "${n.change.to}"\n`;
+        if (n.image) md += `- Current image: ${n.image.src} (shown at ${n.image.shown}${n.image.natural ? ', file is ' + n.image.natural : ''})\n` +
+          (n.image.file.path
+            ? `- New image: \`${n.image.file.path}\` (${kb(n.image.file.size)}). Copy it into the project, optimise it to fit, and point the element at it.\n`
+            : `- New image: a file named "${n.image.file.name}" (${kb(n.image.file.size)}) on the user's computer. Ask them where it is, then copy it into the project, optimise it to fit, and point the element at it.\n`);
+        else if (n.img) md += `- Image: ${n.img.src} (shown at ${n.img.shown})\n`;
+        if ((n.change || n.image) && n.note) md += `- Also: ${n.note}\n`;
+        md += `- Element: \`${n.selector}\`\n`;
+        if (!n.change && n.text) md += `- Its text: "${n.text}"\n`;
+        md += `- Viewport: ${n.width}px wide\n`;
+        const s = n.styles;
+        md += `- Styles: font ${s['font-size']}/${s['line-height']} weight ${s['font-weight']}, color ${s.color}, margin ${s.margin}, padding ${s.padding}, size ${s.width} × ${s.height}\n`;
+        md += `- HTML: \`${n.html.replace(/`/g, "'")}\`\n`;
+      });
+    });
+    return md;
+  }
+  async function copy(text) {
+    try { await navigator.clipboard.writeText(text); }
+    catch {
+      const ta = document.createElement('textarea'); ta.value = text; root.appendChild(ta); ta.select();
+      document.execCommand('copy'); ta.remove();
+    }
+  }
+  async function copySummary() {
+    if (!notes.length) return;
+    const md = buildSummary(notes);
+    await copy(md);
+    if (HELPER) fetch('/__clobber/summary', { method: 'POST', body: md }).catch(() => {});
+    log.unshift({ at: new Date().toISOString(), count: notes.length, pages: pagesIn(notes).length, md });
+    log = log.slice(0, 3); save(K.log, log);
+    notes = []; save(K.notes, notes);
+    renderPins(); renderTray();
+    toast(HELPER ? 'Summary copied. Paste it, or ask Claude to apply the Clobber notes.' : 'Summary copied. Paste it into any model.');
+  }
+  let tt;
+  function toast(msg) { toastEl.textContent = msg; toastEl.classList.add('show'); clearTimeout(tt); tt = setTimeout(() => toastEl.classList.remove('show'), 2400); }
+
+  // ---------- on / off ----------
+  function setOn(v, fromTray) {
+    on = v;
+    if (!on) endEdit(false);
+    // Outside the extension there is no toolbar button, so the tray stays as an Off pill.
+    if (on || !EXT) mount(); else unmount();
+    if (fromTray && EXT) chrome.runtime.sendMessage({ type: 'clobber:set', on }).catch(() => {});
+    else if (!EXT) save(K.on, on);
+    renderPins(); renderTray();
+  }
+  if (EXT) chrome.runtime.onMessage.addListener(m => { if (m && m.type === 'clobber:state') setOn(!!m.on, false); });
+
+  renderTray();
+  if (on || !EXT) mount();
+  addEventListener('load', renderPins);
+  setTimeout(renderPins, 300);
 })();

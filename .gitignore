@@ -22,3 +22,6 @@ node_modules/
 
 # Test sites used during development
 test-site/
+
+# Local leftovers from Clobber 1 sessions and scratch files
+.clobber/

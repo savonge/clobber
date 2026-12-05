@@ -1,22 +1,26 @@
 {
   "manifest_version": 3,
   "name": "Clobber",
-  "version": "1.0.0",
-  "description": "Cmd-click to edit text and images on your own static sites. Saves write back to local files.",
-  "permissions": [
-    "activeTab",
-    "storage"
-  ],
+  "version": "2.0.0",
+  "description": "Point at any page, say what should change, and hand the list to any AI model. Cmd-click to annotate, edit text in place, swap images.",
+  "permissions": ["storage", "downloads", "scripting"],
+  "host_permissions": ["<all_urls>"],
   "icons": {
     "16": "icons/clobber-16.png",
     "48": "icons/clobber-48.png",
     "128": "icons/clobber-128.png"
   },
   "action": {
-    "default_popup": "popup/popup.html",
+    "default_title": "Clobber: turn edit mode on",
     "default_icon": {
       "16": "icons/clobber-16.png",
       "48": "icons/clobber-48.png"
+    }
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": { "default": "Alt+Shift+C", "mac": "Alt+Shift+C" },
+      "description": "Turn edit mode on or off"
     }
   },
   "content_scripts": [
@@ -28,11 +32,5 @@
   ],
   "background": {
     "service_worker": "background/service-worker.js"
-  },
-  "host_permissions": [
-    "file://*/*"
-  ],
-  "optional_host_permissions": [
-    "http://localhost:*/*"
-  ]
+  }
 }

@@ -11,17 +11,17 @@ Thanks for wanting to help. Here's how to make it smooth for everyone.
 
 1. Fork and clone the repo
 2. Open `chrome://extensions`, enable Developer mode, click "Load unpacked," and point it at the `src/` folder
-3. Make a static HTML test page with some `data-edit` attributes and open it in the browser
-4. Edit, reload the extension after code changes, test
+3. Run the demo site with `node skill/clobber-helper.js --dir demo`, or open any page, and turn Clobber on with the toolbar button
+4. Reload the extension after code changes, reload the page, test
 
 There's no build step. The extension is plain JS, HTML, and CSS.
 
 ## What makes a good PR
 
 - **One concern per PR.** A bug fix and an unrelated refactor should be separate PRs.
-- **Test on a real page.** Load the extension, edit some text, replace an image, save, verify the file on disk matches what you expect. Check the git diff.
-- **Keep the core invariant.** Saves must never serialize the live DOM. If your change touches the save path, make sure byte-range patching is still doing the work.
-- **Don't break normal browsing.** Without activation, the extension should have zero impact on page behavior. Links, buttons, form submissions, everything should work identically to an unmodified page.
+- **Test on a real page.** Load the extension, leave a note, edit some text, swap an image, click through to another page, copy the summary and read it.
+- **Test both hosts.** `src/content/clobber.js` runs in the extension and, through `skill/clobber-helper.js`, in the skill. A change to one runs in the other.
+- **Don't break normal browsing.** Where Clobber is off, it must add nothing to the page. Where it is on, plain clicks must still behave exactly as on an unmodified page; only Cmd-clicks belong to Clobber.
 
 ## Code style
 

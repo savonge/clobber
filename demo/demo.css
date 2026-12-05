@@ -1,0 +1,33 @@
+* { box-sizing: border-box; }
+body { margin: 0; font-family: Georgia, "Times New Roman", serif; background: #f4f1ea; color: #1d1d1d; }
+nav { display: flex; align-items: center; justify-content: space-between; padding: 20px 40px; border-bottom: 1px solid #ddd6c8; }
+nav .brand { font-weight: 700; font-size: 18px; text-decoration: none; color: inherit; }
+nav ul { display: flex; gap: 24px; list-style: none; margin: 0; padding: 0; }
+nav a { color: inherit; }
+.menu { position: relative; }
+.menu button, .cta { font: inherit; border: 1px solid #1d1d1d; background: none; padding: 8px 14px; border-radius: 999px; cursor: pointer; }
+.menu .drop { display: none; position: absolute; right: 0; top: 44px; background: #fff; border: 1px solid #ddd6c8; border-radius: 10px; padding: 8px 0; min-width: 160px; }
+.menu.open .drop { display: block; }
+.menu .drop a { display: block; padding: 8px 16px; text-decoration: none; }
+.hero { padding: 90px 40px 60px; max-width: 980px; }
+.hero h1 { font-size: 56px; line-height: 1.05; margin: 0 0 20px; letter-spacing: -0.02em; }
+.hero p { font-size: 20px; line-height: 1.5; max-width: 620px; margin: 0 0 28px; }
+.cta { background: #1d1d1d; color: #f4f1ea; }
+.cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; padding: 0 40px 80px; }
+.card { background: #fff; border-radius: 14px; overflow: hidden; text-decoration: none; color: inherit; display: block; }
+.card .img { aspect-ratio: 4/3; width: 100%; display: block; object-fit: cover; background: center/cover no-repeat; }
+.card h3 { margin: 16px 18px 6px; font-size: 22px; }
+.card p { margin: 0 18px 20px; font-size: 15px; line-height: 1.5; color: #555; }
+.modal { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: none; align-items: center; justify-content: center; }
+.modal.open { display: flex; }
+.modal .sheet { background: #fff; border-radius: 16px; padding: 32px; width: 420px; }
+.modal h2 { margin: 0 0 10px; }
+article { max-width: 760px; padding: 70px 40px; }
+article h1 { font-size: 48px; margin: 0 0 16px; letter-spacing: -0.02em; }
+article .meta { font-family: ui-monospace, Menlo, monospace; font-size: 13px; color: #777; margin-bottom: 32px; }
+article p { font-size: 19px; line-height: 1.6; }
+.stats { display: flex; gap: 48px; margin: 40px 0; }
+.stats b { display: block; font-size: 44px; }
+.stats span { font-size: 14px; color: #666; }
+footer { padding: 30px 40px; border-top: 1px solid #ddd6c8; font-size: 14px; color: #777; }
+@media (max-width: 720px) { .cards { grid-template-columns: 1fr; } .hero h1 { font-size: 38px; } nav ul { display: none; } }

@@ -1,47 +1,44 @@
 # Privacy Policy for Clobber
 
-**Last updated:** May 2026
+**Last updated:** December 2026
 
 ## Overview
 
-Clobber is a Chrome extension for editing text and images on your own static HTML sites. It operates entirely on your local machine and does not collect, transmit, or store any personal data.
+Clobber is a Chrome extension (and a Claude Code skill) for leaving notes on web
+pages and handing them to an AI model. It runs entirely on your computer. It does not
+collect, transmit or sell any data, and it has no servers.
 
-## What data Clobber accesses
+## What Clobber accesses
 
-Clobber accesses the content of web pages you activate it on in order to enable inline editing. Specifically:
+- **Pages where you turn it on.** Clobber can run on any site so it can follow you
+  from page to page, but it stays inactive until you turn it on in a tab with the
+  toolbar button or shortcut. On a page where it is on, it reads the elements you
+  Cmd-click (their text, HTML, a CSS selector and a few computed styles) to write
+  your notes.
+- **Extension storage.** Your current notes, the last three copied summaries and a
+  few UI preferences are kept in `chrome.storage.local` on your computer. Which tabs
+  have edit mode on is kept in session storage and cleared when Chrome closes.
+- **Images you choose.** When you pick a replacement image, Clobber saves a copy to
+  `Downloads/Clobber/` using Chrome's downloads API, so the summary can name a real
+  file path. It does not read any other file.
+- **Clipboard.** Copy summary writes the summary to your clipboard when you press it.
+  Clobber never reads the clipboard.
 
-- **Page HTML source:** Fetched from the current tab to build the source-DOM pairing and position map that power the editing and save system.
-- **Local files:** When you save, Clobber reads and writes files within a folder you explicitly grant access to via Chrome's File System Access API directory picker.
-- **Extension storage:** Your settings (deploy hook URL and folder preferences) are stored locally in Chrome's extension storage (`chrome.storage.local`). This data never leaves your browser.
-- **IndexedDB:** The File System Access directory handle is cached in IndexedDB so you don't have to re-pick your project folder every session.
+## What Clobber does not do
 
-## What data Clobber does NOT access
+- No analytics, telemetry or tracking of any kind.
+- No network requests to anyone. Your notes leave your computer only when you paste
+  them somewhere yourself.
+- No access to browsing history, cookies, passwords or form data.
 
-- Clobber does not collect analytics or telemetry of any kind.
-- Clobber does not transmit data to any external server.
-- Clobber does not read pages you haven't activated it on.
-- Clobber does not access browsing history, cookies, passwords, or any data outside the current page and the folder you've granted access to.
+## The Claude Code skill
 
-## Optional Node helper
-
-If you choose to use the optional Node helper server (`edit-helper.js`) for browsers without File System Access support, that server runs on your local machine (localhost only) and does not communicate with any external service.
-
-## Optional deploy hook
-
-If you configure a Vercel deploy hook URL, Clobber sends a POST request to that URL when you click Deploy. The request contains no user data; it simply triggers a deploy on your Vercel project. No other network requests are made.
-
-## Third parties
-
-Clobber does not use any third-party services, SDKs, analytics libraries, or advertising networks.
+The skill's helper (`clobber-helper.js`) runs on your computer, listens on localhost
+only, and saves chosen images and copied summaries under `~/.clobber/`. It makes no
+requests beyond the local dev server it serves.
 
 ## Data retention
 
-All data stays on your local machine. Uninstalling the extension removes all stored settings and cached directory handles.
-
-## Changes to this policy
-
-If this policy changes, the updated version will be posted in the GitHub repository and the Chrome Web Store listing.
-
-## Contact
-
-For questions about this policy, open an issue on the GitHub repository: https://github.com/savonge/clobber
+Everything stays on your computer. Clear removes your notes; uninstalling the
+extension removes all of its storage. Images in `Downloads/Clobber/` and `~/.clobber/`
+are yours to delete.

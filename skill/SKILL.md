@@ -1,72 +1,87 @@
+---
+name: clobber
+description: Point at a live page, say what should change, then apply it. Opens the user's site (a running dev server or a folder of HTML) through the Clobber helper so they can Cmd-click any element to leave a note, edit text in place, or swap an image, across several pages, then hand Claude the whole list at once. Use when the user types /clobber, asks to "review the page visually", "annotate the site", "leave notes on the page", or says "apply the Clobber notes".
+---
+
 # /clobber
 
-Turn this project's HTML files into a live visual editor. Cmd-click to edit text and images in the browser — saves write back to local files.
+Clobber lets the user show you what to change instead of describing it. They browse
+their own site, Cmd-click things, and type what should change. Text can be edited in
+place and images swapped for a file from their computer. When they are done, the
+notes come to you as one Markdown brief with the page, a CSS selector, the element's
+text, HTML, styles and the viewport width for every note.
 
-## When the user types `/clobber`
+Nothing in the project is edited to make this work. The helper serves the site on
+its own port and adds Clobber to each HTML page as it passes through.
 
-1. **Find HTML files** — Glob for `**/*.html` and `**/*.htm` in the project, respecting `.gitignore`. Skip files inside `node_modules/`, `dist/`, `build/`, `.clobber/`, and `.clobber-backups/`.
+Files in this skill's folder:
+- `clobber-helper.js`: the helper (Node, no dependencies)
+- `clobber.js`: the overlay it injects (same file as the Chrome extension's)
 
-2. **Auto-tag elements** — For each HTML file, parse the markup and add `data-edit="key"` attributes to eligible elements:
-   - **Text**: `h1`–`h6`, `p`, `a`, `span`, `li`, `td`, `th`, `figcaption`, `blockquote`, `label`, `button`, `dt`, `dd`
-   - **Images**: `img` elements with a `src` attribute
-   - Skip elements that already have `data-edit`
-   - Skip elements inside `<script>`, `<style>`, `<head>`
+## `/clobber` or `/clobber <url | folder>`: start a session
 
-   **Key format**: `{page}.{descriptor}` — lowercase, hyphen-separated.
-   - Page prefix = filename without extension
-   - Descriptor = semantic name based on content/role
-   - Must be unique within the file
-   - Examples: `index.hero-heading`, `about.team-photo-1`, `pricing.plan-basic-title`
+1. **Pick the target.**
+   - The user gave a URL (a dev server such as `http://localhost:3000`): proxy it.
+   - The user gave a folder, or the project is plain HTML with no dev server: serve the folder.
+   - Otherwise look for a running dev server: `.claude/launch.json`, the project's
+     `package.json` scripts, or a quick check of the usual ports (3000, 5173, 8000, 8080).
+     If one is running, proxy it. If several are, ask which.
+   - If the project needs a dev server that is not running, start it the way the
+     project normally does, then proxy it.
 
-3. **Drop `.clobber/`** — Create a `.clobber/` directory at the project root containing:
-   - `clobber.js` — copy from this skill's directory (the standalone editor script)
-   - `edit-helper.js` — copy from `helper/edit-helper.js` in the Clobber repo
-
-   The Clobber repo lives at: `~/Documents/Clobber/clobber-repo/`
-   - Skill script: `~/Documents/Clobber/clobber-repo/skill/clobber.js`
-   - Helper: `~/Documents/Clobber/clobber-repo/helper/edit-helper.js`
-
-4. **Inject script tags** — In every HTML file, add just before `</body>` (or at end of file if no `</body>`):
-   ```html
-   <!-- clobber:start -->
-   <script src="{relative-path-to-.clobber}/clobber.js"></script>
-   <!-- clobber:end -->
+2. **Start the helper** in the background (it runs until stopped):
+   ```bash
+   node <this skill's folder>/clobber-helper.js --proxy http://localhost:3000
+   node <this skill's folder>/clobber-helper.js --dir /absolute/path/to/site
    ```
-   Compute the relative path from the HTML file to `.clobber/` at the project root.
-   If the file already has `<!-- clobber:start -->`, skip it (idempotent).
+   It prints `Clobber helper ready: http://localhost:<port>`. The port starts at 7331
+   and moves up if taken. Its state is in `~/.clobber/helper.json`.
 
-5. **Update .gitignore** — Append these lines if not already present:
-   ```
-   .clobber/
-   .clobber-backups/
-   ```
+3. **Open the page.**
+   - In the Claude desktop app, open `http://localhost:<port>` in the Browser pane
+     and show the pane.
+   - Anywhere else, give the user the URL to open in their browser.
 
-6. **Start the helper** — Run `node .clobber/edit-helper.js` in the background with `CLOBBER_ROOT` set to the project root. Confirm it's listening on localhost:8787.
+4. **Tell the user how it works**, in a few lines:
+   - Hold ⌘ (Ctrl on Windows) to see what would be selected, ⌘-click to leave a note.
+   - ⌘-click text to edit it in place; the popover shows the exact change.
+   - ⌘-click an image, then Choose image… to swap it for a file from their computer.
+   - ↑ Parent widens the selection. Plain clicks work as usual, so they can browse.
+   - When done, press **Copy summary** in the tray, then paste it here or just say
+     "apply the Clobber notes".
 
-7. **Report** — Tell the user:
-   - How many files were tagged
-   - How many elements are editable
-   - That they can open any HTML file in the browser (served via localhost or file://) and Cmd-click to edit
-   - That Cmd-S saves changes to disk
+## Applying the notes
 
-## When the user types `/clobber off`
+When the user pastes a Clobber summary, or says "apply the Clobber notes" (read
+`~/.clobber/notes/latest.md`; the helper writes it on every Copy summary):
 
-1. **Stop the helper** — Kill the running `edit-helper.js` process (find it by port 8787 or process name).
+1. Work through every note. Find each element in the source by its text, selector
+   and HTML; the selector describes the rendered page, so the element may come from a
+   template, a component or a data file rather than literal HTML.
+2. "Change text" notes: replace the text exactly as given, From → To.
+3. "Replace image" notes: the new file is at the given path (`~/.clobber/images/…`
+   or `~/Downloads/Clobber/…` from the extension). Copy it into the project's image
+   folder, convert and size it the way the project handles images, and point the
+   element at it. Never reference the file in `~/.clobber` directly.
+4. Plain notes are design requests. Use the viewport width: a note made at 390px is
+   about the mobile layout, so change only that breakpoint unless the note says otherwise.
+5. Follow the project's own rules (CLAUDE.md, staging copies, deploy steps).
+6. Reload the page in the Browser pane and check each change at the width it was
+   noted at. Report what you changed, note by note, and anything you could not match.
+7. Rename `~/.clobber/notes/latest.md` to `applied-<timestamp>.md` so the same batch is
+   not applied twice.
 
-2. **Strip script tags** — Remove the `<!-- clobber:start -->` through `<!-- clobber:end -->` block (inclusive) from every HTML file.
+## `/clobber off`
 
-3. **Strip `data-edit` attributes** — Remove all `data-edit="..."` attributes from every HTML file. Use a regex: `\s*data-edit="[^"]*"` to cleanly remove the attribute and its preceding whitespace.
+Stop the helper: read the pid from `~/.clobber/helper.json` and kill it (or kill
+whatever listens on its port). There is nothing to undo in the project.
 
-4. **Delete `.clobber/`** — Remove the directory and its contents.
+## Limits
 
-5. **Leave `.clobber-backups/`** — Don't touch backups.
-
-6. **Leave `.gitignore`** — The entries are harmless to keep.
-
-7. **Report** — Confirm cleanup is complete and files are back to their original state.
-
-## Arguments
-
-- `/clobber` — default, no args needed
-- `/clobber off` — clean up and reverse everything
-- `/clobber --port 9000` — use a different port for the helper
+- Links written as absolute URLs to the original server (`http://localhost:3000/…`)
+  leave the helper's port, and Clobber disappears on that page. Go back to the
+  helper's URL to continue.
+- Notes are kept per browser origin, so they belong to the helper's port. Starting
+  the helper on a different port starts with an empty list.
+- The Chrome extension does the same on any website without the helper. Its notes
+  arrive the same way: the user pastes the summary.

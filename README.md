@@ -39,8 +39,18 @@ Both run the same overlay (`src/content/clobber.js`), so they look and behave th
   the batch in a **Log** of the last three, so you can copy it again.
 
 Each note in the summary carries the page URL, a CSS selector, the element's text and
-HTML, its key styles and the viewport width, which is what an agent needs to find the
-element in your source code and to know which breakpoint you meant.
+HTML, its key styles and layout, which is what an agent needs to find the element in
+your source code. It also records the context the note was made in, so the agent changes
+the right layout and can see what you saw:
+
+- **Screen**: viewport size and pixel density, touch or mouse, light or dark mode,
+  reduced motion. The summary opens with the browser and engine.
+- **Breakpoints**: the `@media` blocks that were styling the element.
+- **Position**: how far the page was scrolled, where the element sat on screen, and
+  whether it rides in something fixed or sticky.
+- **State**: what had focus, which menu, tab or `<details>` was open, and the classes on
+  `<html>` and `<body>`.
+- The URL's query string and hash, and, with the skill serving a folder, the source file.
 
 ## Install the extension
 

@@ -8,8 +8,10 @@ description: Point at a live page, say what should change, then apply it. Opens 
 Clobber lets the user show you what to change instead of describing it. They browse
 their own site, Cmd-click things, and type what should change. Text can be edited in
 place and images swapped for a file from their computer. When they are done, the
-notes come to you as one Markdown brief with the page, a CSS selector, the element's
-text, HTML, styles and the viewport width for every note.
+notes come to you as one Markdown brief. Every note carries the page, a CSS selector,
+the element's text, HTML, styles and layout, and the context it was made in: viewport
+size and pixel density, touch or mouse, light or dark mode, the @media blocks that were
+styling the element, the scroll position, and any open, focused or toggled state.
 
 Nothing in the project is edited to make this work. The helper serves the site on
 its own port and adds Clobber to each HTML page as it passes through.
@@ -63,12 +65,24 @@ When the user pastes a Clobber summary, or says "apply the Clobber notes" (read
    or `~/Downloads/Clobber/…` from the extension). Copy it into the project's image
    folder, convert and size it the way the project handles images, and point the
    element at it. Never reference the file in `~/.clobber` directly.
-4. Plain notes are design requests. Use the viewport width: a note made at 390px is
-   about the mobile layout, so change only that breakpoint unless the note says otherwise.
-5. Follow the project's own rules (CLAUDE.md, staging copies, deploy steps).
-6. Reload the page in the Browser pane and check each change at the width it was
-   noted at. Report what you changed, note by note, and anything you could not match.
-7. Rename `~/.clobber/notes/latest.md` to `applied-<timestamp>.md` so the same batch is
+4. Plain notes are design requests. Change the layout the note was made at:
+   **Breakpoints** names the @media blocks that styled the element, so edit inside that
+   block (a note made at 390 × 844 under `@media (max-width: 719px)` is about the phone
+   layout only) unless the note says otherwise. **Screen** says whether it was a touch
+   device, dark mode or reduced motion; a note about tap size or an animation depends on it.
+5. **Source file** (pages served with `--dir`) is the file to edit. A **Query string**
+   such as `?test` may mean the site serves a staging copy for that URL: edit the file the
+   URL actually shows, which the project's own rules usually name.
+6. **Position** and **State** say what was on screen: the scroll offset, whether the
+   element sits in something fixed or sticky, what was open or focused, and the classes on
+   `<html>` and `<body>`. Notes on sticky bars, menus and scroll effects only make sense
+   in that state.
+7. Follow the project's own rules (CLAUDE.md, staging copies, deploy steps).
+8. Reload the page in the Browser pane and check each change in the same context:
+   resize to the noted viewport, match dark mode or touch emulation when the note was
+   made with them, scroll to the noted offset and open the same menu or tab. Report what
+   you changed, note by note, and anything you could not match.
+9. Rename `~/.clobber/notes/latest.md` to `applied-<timestamp>.md` so the same batch is
    not applied twice.
 
 ## `/clobber off`

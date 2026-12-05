@@ -24,9 +24,11 @@ fs.mkdirSync(IMAGES, { recursive: true }); fs.mkdirSync(NOTES, { recursive: true
 const OVERLAY = path.join(__dirname, 'clobber.js');
 const TAG = '<script src="/__clobber/clobber.js" data-clobber-helper></script>';
 
-const inject = html => {
+// In --dir mode the helper knows which file it served; Clobber puts it in the summary.
+const inject = (html, file) => {
+  const tag = file ? TAG.replace(' data-clobber-helper', ` data-clobber-helper data-clobber-file="${file.replace(/[&"<>]/g, c => '&#' + c.charCodeAt(0) + ';')}"`) : TAG;
   const i = html.search(/<\/body\s*>(?![\s\S]*<\/body\s*>)/i);
-  return i >= 0 ? html.slice(0, i) + TAG + html.slice(i) : html + TAG;
+  return i >= 0 ? html.slice(0, i) + tag + html.slice(i) : html + tag;
 };
 const readBody = (req, limit = 60 * 1024 * 1024) => new Promise((res, rej) => {
   const chunks = []; let n = 0;
@@ -77,7 +79,7 @@ function serveStatic(req, res, url) {
   fs.readFile(p, (err, data) => {
     if (err) { res.writeHead(404, { 'Content-Type': 'text/plain' }); return res.end('Not found'); }
     const type = TYPES[path.extname(p).toLowerCase()] || 'application/octet-stream';
-    const body = type.startsWith('text/html') ? inject(data.toString('utf8')) : data;
+    const body = type.startsWith('text/html') ? inject(data.toString('utf8'), p) : data;
     res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store' });
     res.end(body);
   });

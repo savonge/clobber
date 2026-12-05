@@ -247,16 +247,94 @@
     }
     return parts.join(' > ');
   }
-  const STYLE_KEYS = ['font-size','font-weight','line-height','color','background-color','margin','padding','width','height','display'];
+  const STYLE_KEYS = ['font-size','font-weight','line-height','font-family','letter-spacing','text-align','color','background-color','background-image',
+    'margin','padding','width','height','display','position','flex-direction','gap','grid-template-columns','align-items','justify-content','border-radius','opacity'];
   const stylesOf = el => { const cs = getComputedStyle(el); const o = {}; STYLE_KEYS.forEach(k => o[k] = cs.getPropertyValue(k)); return o; };
   const clip = (s, n) => (s = (s || '').replace(/\s+/g, ' ').trim()).length > n ? s.slice(0, n - 1) + '…' : s;
+
+  // ---------- context: what the screen, the CSS and the page looked like when a note was made ----------
+  const mq = q => matchMedia(q).matches;
+  const envNow = () => ({
+    w: innerWidth, h: innerHeight, dpr: Math.round(devicePixelRatio * 100) / 100,
+    pointer: mq('(pointer: coarse)') ? 'touch' : mq('(pointer: fine)') ? 'mouse' : 'no pointer',
+    hover: mq('(hover: hover)'), dark: mq('(prefers-color-scheme: dark)'), reduced: mq('(prefers-reduced-motion: reduce)'),
+  });
+  function browserName() {
+    const ua = navigator.userAgent; let m;
+    const os = /iPhone|iPad/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Mac OS X|Macintosh/.test(ua) ? 'macOS'
+      : /Windows/.test(ua) ? 'Windows' : /CrOS/.test(ua) ? 'ChromeOS' : /Linux/.test(ua) ? 'Linux' : '';
+    const b = (m = ua.match(/CriOS\/(\d+)/)) ? `Chrome ${m[1]} (WebKit)`
+      : (m = ua.match(/FxiOS\/(\d+)/)) ? `Firefox ${m[1]} (WebKit)`
+      : (m = ua.match(/Edg\w*\/(\d+)/)) ? `Edge ${m[1]} (Blink)`
+      : (m = ua.match(/OPR\/(\d+)/)) ? `Opera ${m[1]} (Blink)`
+      : (m = ua.match(/Electron\/(\d+)/)) ? `Electron ${m[1]} (Blink, Chrome ${(ua.match(/Chrome\/(\d+)/) || [])[1] || '?'})`
+      : (m = ua.match(/Firefox\/(\d+)/)) ? `Firefox ${m[1]} (Gecko)`
+      : (m = ua.match(/Chrome\/(\d+)/)) ? `Chrome ${m[1]} (Blink)`
+      : (m = ua.match(/Version\/(\d+(?:\.\d+)?).*Safari/)) ? `Safari ${m[1]} (WebKit)`
+      : /AppleWebKit/.test(ua) ? 'WebKit browser' : 'unknown browser';
+    return os ? `${b} on ${os}` : b;
+  }
+  // The @media blocks that matched when the note was made: the ones holding a rule for this
+  // element, and, as a fallback, every query active on the page. Cross-origin sheets are skipped.
+  function mediaFor(el) {
+    const hit = new Set(), active = new Set();
+    const walk = (rules, conds) => {
+      for (const r of rules) {
+        if (r.media && r.cssRules) {                       // @media
+          const c = r.conditionText || r.media.mediaText;
+          if (!mq(c)) continue;
+          active.add(c); walk(r.cssRules, [...conds, c]);
+        } else if (r.styleSheet) {                         // @import
+          try { walk(r.styleSheet.cssRules, conds); } catch {}
+        } else if (r.selectorText) {
+          if (conds.length) try { if (el.matches(r.selectorText)) hit.add(conds.join(' and ')); } catch {}
+          if (r.cssRules && r.cssRules.length) walk(r.cssRules, conds); // nested CSS
+        } else if (r.cssRules) walk(r.cssRules, conds);    // @supports, @layer, @container
+      }
+    };
+    for (const s of document.styleSheets) {
+      let rules; try { rules = s.cssRules; } catch { continue; }
+      const own = s.media && s.media.length ? s.media.mediaText : '';
+      if (own && !mq(own)) continue;
+      walk(rules, own ? [own] : []);
+    }
+    return { el: [...hit].slice(0, 8), all: [...active].slice(0, 10) };
+  }
+  // Where the element sat on screen, and whether it rides in something fixed or sticky.
+  function scrollOf(el) {
+    const r = el.getBoundingClientRect();
+    let pinned = null;
+    for (let n = el; n && n !== document.documentElement; n = n.parentElement) {
+      const p = getComputedStyle(n).position;
+      if (p === 'fixed' || p === 'sticky') { pinned = n === el ? `${p} itself` : `inside a ${p} ${label(n)}`; break; }
+    }
+    return { y: Math.round(scrollY), max: Math.max(0, Math.round(document.documentElement.scrollHeight - innerHeight)),
+             top: Math.round(r.top), left: Math.round(r.left), pinned };
+  }
+  // Transient state the note may depend on. Hover is left out: a Cmd-click always hovers.
+  function stateOf(el) {
+    const out = [];
+    const a = document.activeElement;
+    if (a && a !== document.body && a !== document.documentElement && a !== host)
+      out.push('focus ' + (a === el ? 'on this element' : el.contains(a) ? 'inside it, on ' + label(a) : 'on ' + label(a)));
+    const OPEN = 'details[open], dialog[open], [aria-expanded="true"], [aria-selected="true"], [data-state="open"], [data-state="active"]';
+    let open; try { open = el.closest(OPEN + ', [popover]:popover-open'); } catch { open = el.closest(OPEN); } // :popover-open is recent
+    if (open) out.push('open/selected: ' + (open === el ? 'this element' : label(open)));
+    try { ['checked', 'disabled', 'invalid'].forEach(s => { if (el.matches(':' + s)) out.push(s); }); } catch {}
+    const cls = n => clip(n.getAttribute('class') || '', 120);
+    if (cls(document.documentElement)) out.push(`<html class="${cls(document.documentElement)}">`);
+    if (document.body && cls(document.body)) out.push(`<body class="${cls(document.body)}">`);
+    return out;
+  }
+  // Set by skill/clobber-helper.js in --dir mode: the file this page was served from.
+  const sourceFile = () => document.querySelector('script[data-clobber-helper]')?.dataset.clobberFile || null;
   const place = (box, el) => {
     const r = el.getBoundingClientRect();
     Object.assign(box.style, { display: 'block', left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' });
   };
 
   // ---------- state ----------
-  let modHeld = false, lastTarget = null, current = null, orig = null, origOuter = '', editing = false, imgInfo = null, imgPick = null;
+  let modHeld = false, lastTarget = null, current = null, orig = null, origOuter = '', editing = false, imgInfo = null, imgPick = null, snap = null;
 
   // ---------- hover outline while Cmd is held ----------
   function showHover() {
@@ -297,6 +375,9 @@
     current = el;
     orig = el.innerHTML;
     origOuter = el.outerHTML;
+    // Taken now, before Clobber makes the element editable or the user scrolls away.
+    snap = { env: envNow(), browser: browserName(), media: mediaFor(el), scroll: scrollOf(el), state: stateOf(el),
+             hash: location.hash, file: sourceFile() };
     hoverBox.style.display = 'none';
     place(selBox, el);
     popEl.textContent = label(el);
@@ -408,6 +489,7 @@
       if (text) prev.note = prev.note ? prev.note + '. ' + text : text;
       if (image) prev.image = image;
       prev.width = innerWidth;
+      Object.assign(prev, snap, { styles: stylesOf(el) });
       save(K.notes, notes); endEdit(true); renderPins(); renderTray(); return;
     }
     notes.push({
@@ -420,6 +502,7 @@
       note: text,
       change: changed ? { from: before.trim(), to: after.trim() } : null,
       image, img: imgInfo,
+      ...snap,
       at: new Date().toISOString(),
     });
     save(K.notes, notes);
@@ -534,10 +617,17 @@
     let md = `# Website changes: ${plural(list.length, 'note')} on ${plural(pages.length, 'page')}\n\n` +
       `Apply these changes to the site's source code. Each note gives the page, the element (CSS selector, its text and HTML as rendered) and what should change. ` +
       `Find the element in the source by its text and selector; it may come from a template or data, not literal HTML. ` +
-      `The viewport width tells you which screen size the note was made at.\n`;
+      `Screen, Breakpoints, Position and State describe what the page looked like when the note was made: ` +
+      `change the layout the note was made at (its @media block), and recreate the same state before checking your change.\n`;
+    const browsers = [...new Set(list.map(n => n.browser).filter(Boolean))];
+    if (browsers.length) md += `\nSeen in ${browsers.join(', ')}.\n`;
     pages.forEach(u => {
       const first = list.find(n => n.url === u);
+      const q = new URL(u).search;
       md += `\n## ${new URL(u).pathname}  ·  ${first.title}\n${u}\n`;
+      const file = list.find(n => n.url === u && n.file)?.file;
+      if (file) md += `- Source file: \`${file}\`\n`;
+      if (q) md += `- Query string: \`${q}\`. The site may serve a different file or variant for it; edit the one this URL shows.\n`;
       list.forEach((n, i) => {
         if (n.url !== u) return;
         md += `\n### ${i + 1}. ${n.change ? 'Change text' : n.image ? 'Replace image' : n.note}\n`;
@@ -550,9 +640,33 @@
         if ((n.change || n.image) && n.note) md += `- Also: ${n.note}\n`;
         md += `- Element: \`${n.selector}\`\n`;
         if (!n.change && n.text) md += `- Its text: "${n.text}"\n`;
-        md += `- Viewport: ${n.width}px wide\n`;
+        if (n.hash) md += `- URL hash: \`${n.hash}\`\n`;
+        const e = n.env;
+        md += e ? `- Screen: ${e.w} × ${e.h} viewport @${e.dpr}x, ${e.pointer}${e.hover ? '' : ', no hover'}, ${e.dark ? 'dark' : 'light'} mode${e.reduced ? ', reduced motion' : ''}\n`
+                : `- Viewport: ${n.width}px wide\n`;
+        if (n.media) md += n.media.el.length ? `- Breakpoints: styled by ${n.media.el.map(c => `@media ${c}`).join('; ')}\n`
+          : `- Breakpoints: no @media rule styles this element${n.media.all.length ? `; active on the page: ${n.media.all.join('; ')}` : ''}\n`;
+        const sc = n.scroll;
+        if (sc) md += `- Position: scrolled ${sc.y} of ${sc.max}px; element ${sc.top}px from the top of the viewport` +
+          (e ? ` (${Math.round(sc.top / e.h * 100)}% down)` : '') + (sc.pinned ? `, ${sc.pinned}` : '') + `\n`;
+        if (n.state && n.state.length) md += `- State: ${n.state.join('; ')}\n`;
         const s = n.styles;
-        md += `- Styles: font ${s['font-size']}/${s['line-height']} weight ${s['font-weight']}, color ${s.color}, margin ${s.margin}, padding ${s.padding}, size ${s.width} × ${s.height}\n`;
+        const fam = s['font-family'] ? ' ' + s['font-family'].split(',')[0].replace(/["']/g, '') : '';
+        md += `- Styles: font ${s['font-size']}/${s['line-height']} weight ${s['font-weight']}${fam}` +
+          (s['letter-spacing'] && s['letter-spacing'] !== 'normal' ? `, tracking ${s['letter-spacing']}` : '') +
+          `, color ${s.color}` + (s['background-color'] && !/rgba\(0, 0, 0, 0\)|transparent/.test(s['background-color']) ? `, background ${s['background-color']}` : '') +
+          (s['background-image'] && s['background-image'] !== 'none' ? `, background-image ${clip(s['background-image'], 80)}` : '') +
+          `, margin ${s.margin}, padding ${s.padding}, size ${s.width} × ${s.height}` +
+          (s['border-radius'] && s['border-radius'] !== '0px' ? `, radius ${s['border-radius']}` : '') +
+          (s.opacity && s.opacity !== '1' ? `, opacity ${s.opacity}` : '') + `\n`;
+        // Layout: only the properties that are not at their default.
+        const DEF = { display: '', position: 'static', 'flex-direction': 'row', gap: 'normal', 'grid-template-columns': 'none',
+          'align-items': 'normal', 'justify-content': 'normal', 'text-align': 'start' };
+        const flex = /flex/.test(s.display || ''), grid = /grid/.test(s.display || '');
+        const lay = Object.keys(DEF).filter(k => s[k] && s[k] !== DEF[k] && !(k === 'display' && /^(block|inline)$/.test(s[k])))
+          .filter(k => !((k === 'flex-direction' && !flex) || (k === 'grid-template-columns' && !grid) || (k === 'gap' && !flex && !grid)))
+          .map(k => `${k} ${clip(s[k], 80)}`);
+        if (lay.length) md += `- Layout: ${lay.join(', ')}\n`;
         md += `- HTML: \`${n.html.replace(/`/g, "'")}\`\n`;
       });
     });

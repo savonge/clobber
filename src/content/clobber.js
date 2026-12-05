@@ -127,6 +127,13 @@
     .actions { display: flex; gap: 6px; padding: 10px 12px 12px; }
     .actions .btn { background: #262626; color: #fff; }
     .actions .btn.primary { background: #3b82f6; flex: 1; }
+    .actions { justify-content: flex-end; }
+    .hcopy { background: #3b82f6; color: #fff; padding: 5px 11px; flex: none; }
+    .hcopy:hover { background: #2563eb; }
+    .count .notes { display: inline-flex; align-items: center; gap: 4px; color: #ddd; border-radius: 6px; padding: 3px 6px; margin: -3px -6px; }
+    .thead:hover .count .notes { background: #262626; color: #fff; }
+    .caret { width: 10px; height: 10px; transition: transform .15s; }
+    .caret.open { transform: rotate(180deg); }
     .toast { position: fixed; left: 50%; bottom: 72px; transform: translateX(-50%); background: #111; color: #fff; font-size: 13px;
              padding: 9px 14px; border-radius: 10px; pointer-events: none; opacity: 0; transition: opacity .2s;
              box-shadow: 0 10px 40px rgba(0,0,0,.35); max-width: calc(100vw - 32px); text-align: center; }
@@ -463,8 +470,12 @@
     const np = pagesIn(notes).length;
     // Until the first note, the pill says how to make one.
     const hint = on && !notes.length;
+    // With notes, the pill carries the count, a view/hide toggle for the list and Copy, always in reach.
     const count = !on ? 'Off' : hint ? `<span class="kbd">${MODLABEL}</span>click anything to add a note`
-      : `${plural(notes.length, 'note')} · ${plural(np, 'page')}`;
+      : `<span class="notes" title="${trayOpen ? 'Hide' : 'Show'} the list">${plural(notes.length, 'note')}` +
+        // the list opens upward, so the caret points up while closed and down while open
+        `<svg class="caret${trayOpen ? ' open' : ''}" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.5 5 3.5 8 6.5"/></svg></span>`;
+    const copyBtn = on && notes.length ? `<button class="btn hcopy" data-act="copy" title="Copy the summary for ${plural(np, 'page')}">Copy</button>` : '';
     tray.className = 'tray' + (trayOpen && on ? '' : ' min');
     let body = '';
     if (trayOpen && on) {
@@ -491,9 +502,12 @@
         });
       }
       body += `</div></div>`;
-      if (view === 'notes') body += `<div class="actions"><button class="btn primary" data-act="copy" ${notes.length ? '' : 'disabled'}>Copy summary</button><button class="btn" data-act="clear" ${notes.length ? '' : 'disabled'}>Clear</button></div>`;
+      if (view === 'notes' && notes.length) body += `<div class="actions"><button class="btn" data-act="clear">Clear all</button></div>`;
     }
-    tray.innerHTML = `<div class="thead"><span class="logo">Clobber</span><span class="count${hint ? ' hint' : ''}">${count}</span><span class="switch ${on ? 'on' : ''}" title="Edit mode"></span></div>${body}`;
+    // The extension's toolbar button is its on/off switch. Elsewhere (the skill, a plain
+    // <script>) there is no toolbar, so the switch sits with the name, Copy stays on the right.
+    const sw = EXT ? '' : `<span class="switch ${on ? 'on' : ''}" title="${on ? 'Turn Clobber off' : 'Turn Clobber on'}"></span>`;
+    tray.innerHTML = `<div class="thead">${sw}<span class="logo">Clobber</span><span class="count${hint ? ' hint' : ''}">${count}</span>${copyBtn}</div>${body}`;
   }
   tray.addEventListener('click', e => {
     const t = e.target.closest('[data-view],[data-del],[data-go],[data-act],[data-recopy],.switch,.thead');

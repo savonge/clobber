@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Clobber",
   "version": "2.0.0",
-  "description": "Point at any page, say what should change, and hand the list to any AI model. Cmd-click to annotate, edit text in place, swap images.",
+  "description": "Point at any page, say what should change, hand the list to any AI model. Cmd-click to annotate, edit text in place, swap images.",
   "permissions": ["storage", "downloads", "scripting"],
   "host_permissions": ["<all_urls>"],
   "icons": {

@@ -24,6 +24,8 @@
   const MODKEY = isMac ? 'Meta' : 'Control';
   const modOf = e => (isMac ? e.metaKey : e.ctrlKey);
   const MODLABEL = isMac ? '⌘' : 'Ctrl';
+  // Phones and tablets: no Cmd key and no hover, so a Select switch in the tray turns taps into picks.
+  const TOUCH = matchMedia('(hover: none) and (pointer: coarse)').matches;
 
   // ---------- storage: chrome.storage.local in the extension, localStorage elsewhere ----------
   const K = { notes: 'clobber2.notes', log: 'clobber2.log', on: 'clobber2.on', open: 'clobber2.trayOpen' };
@@ -53,6 +55,7 @@
   // ---------- UI host in a shadow root so page CSS can't touch it ----------
   const host = document.createElement('clobber-ui');
   host.style.cssText = 'all: initial; position: fixed; inset: 0; pointer-events: none; z-index: 2147483647;';
+  if (TOUCH) host.classList.add('touch');
   const root = host.attachShadow({ mode: 'open' });
   root.innerHTML = `
   <style>
@@ -139,6 +142,21 @@
              box-shadow: 0 10px 40px rgba(0,0,0,.35); max-width: calc(100vw - 32px); text-align: center; }
     .toast .kbd { margin: 0 2px; }
     .toast.show { opacity: 1; }
+    .thead .pickbtn { background: #262626; color: #fff; padding: 5px 10px; flex: none; }
+    .thead .pickbtn.on { background: #fff; color: #111; }
+
+    /* touch: fingers need bigger targets, and 16px text stops iOS zooming into the field */
+    :host(.touch) .pin { width: 28px; height: 28px; margin: -14px 0 0 -14px; font-size: 13px; line-height: 28px; }
+    :host(.touch) .pin::before { content: ""; position: absolute; inset: -8px; }
+    :host(.touch) .btn { padding: 9px 12px; font-size: 14px; min-height: 38px; }
+    :host(.touch) .pop { padding: 12px; }
+    :host(.touch) textarea { font-size: 16px; height: 80px; }
+    :host(.touch) .tray, :host(.touch) .tray.min { left: 10px; right: 10px; bottom: calc(10px + env(safe-area-inset-bottom)); width: auto; }
+    :host(.touch) .thead { min-height: 52px; }
+    :host(.touch) .count { white-space: normal; line-height: 1.25; }
+    :host(.touch) .item { padding: 8px 0; font-size: 14px; }
+    :host(.touch) .item .x { padding: 8px 10px; font-size: 16px; }
+    :host(.touch) .toast { bottom: calc(76px + env(safe-area-inset-bottom)); }
   </style>
   <div class="box hover"><span class="tag"></span></div>
   <div class="box sel"></div>
@@ -147,6 +165,7 @@
     <div class="row">
       <span class="el"></span>
       <button class="btn parent" title="Select parent (↑)">↑ Parent</button>
+      <button class="btn child" title="Back to the child (↓)">↓ Child</button>
       <button class="btn ghost close" title="Cancel (Esc)">✕</button>
     </div>
     <div class="change"></div>
@@ -335,6 +354,7 @@
 
   // ---------- state ----------
   let modHeld = false, lastTarget = null, current = null, orig = null, origOuter = '', editing = false, imgInfo = null, imgPick = null, snap = null;
+  let picking = TOUCH, trail = []; // trail: the children ↑ Parent walked up from, for ↓ Child
 
   // ---------- hover outline while Cmd is held ----------
   function showHover() {
@@ -352,26 +372,42 @@
   addEventListener('keyup', e => { if (e.key === MODKEY) { modHeld = false; showHover(); } }, true);
   addEventListener('blur', () => { modHeld = false; showHover(); });
 
-  // ---------- Cmd-click: swallow it entirely, select instead ----------
+  // ---------- touch: with Select on, a tap picks what it lands on ----------
+  // Picked on pointerup, not click: iOS skips click on elements that look inert. A finger that
+  // moved is a scroll, not a tap. Registered before `swallow`, which stops the event for the page.
+  let down = null;
+  if (TOUCH) {
+    addEventListener('pointerdown', e => { down = on && picking && !isOurs(e) && e.isPrimary ? { x: e.clientX, y: e.clientY, t: e.target } : null; }, true);
+    addEventListener('pointercancel', () => { down = null; }, true);
+    addEventListener('pointerup', e => {
+      const d = down; down = null;
+      if (!d || !on || !picking || Math.hypot(e.clientX - d.x, e.clientY - d.y) > 10) return;
+      if (current && editing && e.composedPath().includes(current)) return; // a tap in the text moves the caret
+      select(d.t);
+    }, true);
+  }
+
+  // ---------- Cmd-click (or a tap with Select on): swallow it entirely, select instead ----------
   const swallow = e => {
     if (!on || isOurs(e)) return;
     // While text is being edited in place, plain clicks inside it only move the caret:
     // no link navigation, no button action, no page handlers. Mousedown keeps its default
     // so caret placement and word selection still work.
-    if (current && editing && !modOf(e) && e.composedPath().includes(current)) {
+    if (current && editing && (!modOf(e) || picking) && e.composedPath().includes(current)) {
       e.stopImmediatePropagation();
       if (e.type === 'click' || e.type === 'auxclick') e.preventDefault();
       return;
     }
-    if (!modOf(e)) return;
+    if (!modOf(e) && !picking) return;
     e.preventDefault(); e.stopImmediatePropagation();
-    if (e.type === 'click') select(e.target);
+    if (e.type === 'click' && !picking) select(e.target);
   };
   ['pointerdown','mousedown','pointerup','mouseup','click','auxclick','dblclick'].forEach(t => addEventListener(t, swallow, true));
 
   // ---------- popover ----------
-  function select(el) {
+  function select(el, keepTrail) {
     if (current) endEdit(false);
+    if (!keepTrail) trail = [];
     current = el;
     orig = el.innerHTML;
     origOuter = el.outerHTML;
@@ -382,6 +418,7 @@
     place(selBox, el);
     popEl.textContent = label(el);
     $('.pop .parent').disabled = !el.parentElement || el === document.body;
+    $('.pop .child').disabled = !trail.length;
     popTa.value = '';
     popChange.style.display = 'none'; popChange.innerHTML = '';
     imgRow.style.display = 'none'; iname.innerHTML = ''; imgPick = null; imgInfo = null;
@@ -404,14 +441,20 @@
       el.dataset.clobberPrevOutline = el.style.outline; el.style.outline = 'none';
       el.dataset.clobberPrevUs = el.style.userSelect; el.style.userSelect = 'text'; el.style.webkitUserSelect = 'text';
     } else {
-      popHint.textContent = 'Enter to add · Esc to cancel';
+      popHint.textContent = TOUCH ? '' : 'Enter to add · Esc to cancel';
     }
     pop.style.display = 'block';
+    if (TOUCH) tray.style.display = 'none'; // the sheet takes the bar's place at the bottom
     positionPop();
-    setTimeout(() => {
+    // On touch the sheet docks at the bottom: lift the element above it so it stays in sight.
+    if (TOUCH) { const r = el.getBoundingClientRect(), room = innerHeight - pop.offsetHeight - 24;
+      if (r.bottom > room && r.top > 60) scrollBy({ top: Math.min(r.bottom - room, r.top - 60), behavior: 'smooth' }); }
+    const focus = () => {
       if (editing) { el.focus(); const s = getSelection(); s.selectAllChildren(el); s.collapseToEnd(); }
-      else popTa.focus();
-    }, 0);
+      else if (!(TOUCH && image)) popTa.focus(); // no keyboard over an image you are about to swap
+    };
+    // iOS only raises the keyboard for a focus made inside the tap itself.
+    TOUCH ? focus() : setTimeout(focus, 0);
   }
   function onTextInput() {
     const tmp = document.createElement('div'); tmp.innerHTML = orig;
@@ -439,6 +482,14 @@
   function positionPop() {
     if (!current) return;
     place(selBox, current);
+    if (TOUCH) {
+      // A sheet across the bottom of what is visible, so it rides above the on-screen keyboard.
+      const vv = window.visualViewport, vw = vv ? vv.width : innerWidth, vh = vv ? vv.height : innerHeight;
+      pop.style.width = (vw - 16) + 'px';
+      pop.style.left = ((vv ? vv.offsetLeft : 0) + 8) + 'px';
+      pop.style.top = Math.max(8, (vv ? vv.offsetTop : 0) + vh - (pop.offsetHeight || 150) - 8) + 'px';
+      return;
+    }
     const r = current.getBoundingClientRect(), w = 300, h = pop.offsetHeight || 150;
     let top = r.bottom + 10;
     if (top + h > innerHeight - 8) top = Math.max(8, r.top - h - 10);
@@ -464,7 +515,7 @@
     }
     imgPick = null; $('.pick').textContent = 'Choose image…';
     current = null; editing = false;
-    pop.style.display = 'none'; selBox.style.display = 'none';
+    pop.style.display = 'none'; selBox.style.display = 'none'; tray.style.display = '';
   }
   let committing = false;
   async function commit() {
@@ -511,7 +562,8 @@
   }
   $('.pop .save').onclick = commit;
   $('.pop .close').onclick = () => endEdit(false);
-  $('.pop .parent').onclick = () => { const p = current && current.parentElement; if (p) { endEdit(false); select(p); } };
+  $('.pop .parent').onclick = () => { const c = current, p = c && c.parentElement; if (p) { endEdit(false); trail.push(c); select(p, true); } };
+  $('.pop .child').onclick = () => { const c = trail.pop(); if (c && c.isConnected) { endEdit(false); select(c, true); } };
   // keys while the popover is open (works from the textarea and from in-place text editing)
   addEventListener('keydown', e => {
     if (!current) return;
@@ -520,6 +572,7 @@
     if (e.key === 'Escape') { e.preventDefault(); endEdit(false); }
     else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); commit(); }
     else if (e.key === 'ArrowUp' && (e.altKey || (!inTa && !editing))) { e.preventDefault(); $('.pop .parent').click(); }
+    else if (e.key === 'ArrowDown' && (e.altKey || (!inTa && !editing)) && trail.length) { e.preventDefault(); $('.pop .child').click(); }
   }, true);
 
   // ---------- pins ----------
@@ -544,6 +597,7 @@
   const reflow = () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => { renderPins(); positionPop(); if (!modHeld) hoverBox.style.display = 'none'; else showHover(); }); };
   addEventListener('scroll', reflow, true);
   addEventListener('resize', reflow);
+  if (TOUCH && window.visualViewport) { visualViewport.addEventListener('resize', reflow); visualViewport.addEventListener('scroll', reflow); }
 
   // ---------- tray ----------
   const pagesIn = list => [...new Set(list.map(n => n.url))];
@@ -554,10 +608,11 @@
     // Until the first note, the pill says how to make one.
     const hint = on && !notes.length;
     // With notes, the pill carries the count, a view/hide toggle for the list and Copy, always in reach.
-    const count = !on ? 'Off' : hint ? `<span class="kbd">${MODLABEL}</span>click anything to add a note`
+    const count = !on ? 'Off' : hint ? (TOUCH ? (picking ? 'Tap anything to add a note' : 'Taps browse. Select to add notes') : `<span class="kbd">${MODLABEL}</span>click anything to add a note`)
       : `<span class="notes" title="${trayOpen ? 'Hide' : 'Show'} the list">${plural(notes.length, 'note')}` +
         // the list opens upward, so the caret points up while closed and down while open
         `<svg class="caret${trayOpen ? ' open' : ''}" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.5 5 3.5 8 6.5"/></svg></span>`;
+    const pickBtn = on && TOUCH ? `<button class="btn pickbtn${picking ? ' on' : ''}" data-act="pick" title="${picking ? 'Taps pick elements' : 'Taps browse the page'}">Select</button>` : '';
     const copyBtn = on && notes.length ? `<button class="btn hcopy" data-act="copy" title="Copy the summary for ${plural(np, 'page')}">Copy</button>` : '';
     tray.className = 'tray' + (trayOpen && on ? '' : ' min');
     let body = '';
@@ -566,7 +621,9 @@
         <button class="btn ${view === 'notes' ? 'cur' : ''}" data-view="notes">Notes</button>
         <button class="btn ${view === 'log' ? 'cur' : ''}" data-view="log">Log (${log.length})</button></div><div class="list">`;
       if (view === 'notes') {
-        if (!notes.length) body += `<div class="empty">Hold <b>${MODLABEL}</b> and click anything to leave a note.<br>Text gets edited in place.<br>Plain clicks work as usual, so browse freely.</div>`;
+        if (!notes.length) body += TOUCH
+          ? `<div class="empty">With <b>Select</b> on, tap anything to leave a note.<br>Text gets edited in place.<br>Turn Select off to scroll menus and follow links.</div>`
+          : `<div class="empty">Hold <b>${MODLABEL}</b> and click anything to leave a note.<br>Text gets edited in place.<br>Plain clicks work as usual, so browse freely.</div>`;
         pagesIn(notes).forEach(u => {
           body += `<div class="page">${esc(new URL(u).pathname)}</div>`;
           notes.forEach((n, i) => {
@@ -590,7 +647,7 @@
     // The extension's toolbar button is its on/off switch. Elsewhere (the skill, a plain
     // <script>) there is no toolbar, so the switch sits with the name, Copy stays on the right.
     const sw = EXT ? '' : `<span class="switch ${on ? 'on' : ''}" title="${on ? 'Turn Clobber off' : 'Turn Clobber on'}"></span>`;
-    tray.innerHTML = `<div class="thead">${sw}<span class="logo">Clobber</span><span class="count${hint ? ' hint' : ''}">${count}</span>${copyBtn}</div>${body}`;
+    tray.innerHTML = `<div class="thead">${sw}<span class="logo">Clobber</span><span class="count${hint ? ' hint' : ''}">${count}</span>${pickBtn}${copyBtn}</div>${body}`;
   }
   tray.addEventListener('click', e => {
     const t = e.target.closest('[data-view],[data-del],[data-go],[data-act],[data-recopy],.switch,.thead');
@@ -607,6 +664,7 @@
     }
     if (t.dataset.recopy) { copy(log[+t.dataset.recopy].md).then(() => toast('Copied again')); return; }
     if (t.dataset.act === 'copy') { copySummary(); return; }
+    if (t.dataset.act === 'pick') { picking = !picking; if (!picking) endEdit(false); renderTray(); toast(picking ? 'Select on: tap anything to add a note' : 'Select off: taps browse the page'); return; }
     if (t.dataset.act === 'clear') { if (confirm(`Clear ${plural(notes.length, 'note')}?`)) { notes = []; save(K.notes, notes); renderPins(); renderTray(); } return; }
     if (t.classList.contains('thead') && on) { trayOpen = !trayOpen; save(K.open, trayOpen); renderTray(); }
   });
@@ -675,20 +733,24 @@
   async function copy(text) {
     try { await navigator.clipboard.writeText(text); }
     catch {
+      // No async clipboard on plain http (a phone on the helper's Wi-Fi address): best effort.
       const ta = document.createElement('textarea'); ta.value = text; root.appendChild(ta); ta.select();
-      document.execCommand('copy'); ta.remove();
+      try { document.execCommand('copy'); } catch {} ta.remove();
     }
   }
   async function copySummary() {
     if (!notes.length) return;
     const md = buildSummary(notes);
     await copy(md);
-    if (HELPER) fetch('/__clobber/summary', { method: 'POST', body: md }).catch(() => {});
+    // Through the helper the brief also lands in ~/.clobber/notes/latest.md, which is how notes
+    // made on a phone reach Claude Code on the computer.
+    const sent = HELPER && await fetch('/__clobber/summary', { method: 'POST', body: md }).then(r => r.ok, () => false);
     log.unshift({ at: new Date().toISOString(), count: notes.length, pages: pagesIn(notes).length, md });
     log = log.slice(0, 3); save(K.log, log);
     notes = []; save(K.notes, notes);
     renderPins(); renderTray();
-    toast(HELPER ? 'Summary copied. Paste it, or ask Claude to apply the Clobber notes.' : 'Summary copied. Paste it into any model.');
+    toast(sent ? (TOUCH ? 'Sent to your computer. Ask Claude to apply the Clobber notes.' : 'Summary copied. Paste it, or ask Claude to apply the Clobber notes.')
+      : HELPER ? 'The helper did not get it. The brief is in the Log: copy it from there.' : 'Summary copied. Paste it into any model.', 3200);
   }
   let tt;
   function toast(msg, ms = 2400, html = false) {
@@ -697,7 +759,7 @@
   }
   const k = `<span class="kbd">${MODLABEL}</span>`;
   const nw = t => `<span style="white-space:nowrap">${t}</span>`;
-  const announce = () => toast(`Edit mode on · ${nw(`hold ${k} to see`)}, ${nw(`${k}-click to add a note`)}`, 3200, true);
+  const announce = () => TOUCH ? toast('Edit mode on · tap anything to add a note', 3200) : toast(`Edit mode on · ${nw(`hold ${k} to see`)}, ${nw(`${k}-click to add a note`)}`, 3200, true);
 
   // ---------- on / off ----------
   // `announce` is set when the user just switched it on (toolbar, shortcut or tray),

@@ -4,19 +4,35 @@
 //   node clobber-helper.js --proxy http://localhost:3000   (any running dev server)
 //   node clobber-helper.js --dir ./site                    (a folder of static files)
 //   options: --port 7331 (the next free port is used if taken)
+//            --phone  also serve on this computer's Wi-Fi address, so a phone on the same
+//                     network can leave notes. Open http://localhost:<port>/__clobber/phone
+//                     on the computer and scan the code. Other devices need its one-time
+//                     token (set as a cookie by the code's link); without it they get 403.
 //
 // It serves the site on its own port and adds Clobber to every HTML page on the
 // way out, so no project file is ever edited. It also takes what Clobber sends:
 //   POST /__clobber/image?name=…  saves a chosen image to ~/.clobber/images
 //   POST /__clobber/summary       saves the copied summary to ~/.clobber/notes/latest.md
 
-const http = require('http'), net = require('net'), fs = require('fs'), path = require('path'), os = require('os');
+const http = require('http'), net = require('net'), fs = require('fs'), path = require('path'), os = require('os'), crypto = require('crypto');
 
 const args = process.argv.slice(2);
 const opt = k => { const i = args.indexOf('--' + k); return i >= 0 ? args[i + 1] : null; };
 const target = opt('proxy') ? new URL(opt('proxy')) : null;
 const dir = !target ? path.resolve(opt('dir') || '.') : null;
 let port = +(opt('port') || 7331);
+const PHONE = args.includes('--phone');
+const BIND = PHONE ? '0.0.0.0' : '127.0.0.1';
+const TOKEN = crypto.randomBytes(12).toString('base64url');
+// The computer's addresses on the local network, Wi-Fi or Ethernet first.
+const lanIPs = () => Object.entries(os.networkInterfaces())
+  .flatMap(([name, list]) => list.filter(i => i.family === 'IPv4' && !i.internal && !i.address.startsWith('169.254.')).map(i => ({ name, address: i.address })))
+  .sort((a, b) => /^en/.test(b.name) - /^en/.test(a.name)).map(i => i.address);
+const phoneURL = ip => `http://${ip}:${port}/?clobber=${TOKEN}`;
+const isLocal = req => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+const cookieToken = req => (String(req.headers.cookie || '').match(/(?:^|;\s*)clobber_token=([\w-]+)/) || [])[1];
+// Forward the site's own cookies, not ours.
+const dropOurCookie = c => c && c.split(/;\s*/).filter(p => !p.startsWith('clobber_token=')).join('; ');
 
 const HOME = path.join(os.homedir(), '.clobber');
 const IMAGES = path.join(HOME, 'images'), NOTES = path.join(HOME, 'notes');
@@ -44,7 +60,29 @@ function uniquePath(folder, name) {
   return p;
 }
 
+function phonePage(res) {
+  const { svg } = require('./qr.js');
+  const ips = lanIPs();
+  const body = ips.length ? ips.map((ip, i) => `<figure>${svg(phoneURL(ip), 7)}<figcaption>${i ? 'Or ' : ''}<code>${ip}:${port}</code></figcaption></figure>`).join('')
+    : '<p>This computer has no local network address. Join Wi-Fi and reload.</p>';
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(`<!doctype html><meta name="viewport" content="width=device-width"><title>Clobber on your phone</title>
+<style>body{font:15px/1.5 -apple-system,system-ui,sans-serif;max-width:560px;margin:48px auto;padding:0 24px;color:#111}
+h1{font-size:22px;margin:0 0 8px}figure{margin:24px 0;display:inline-block;text-align:center}svg{display:block;border-radius:8px}
+code{font:13px ui-monospace,Menlo,monospace}p{color:#555}</style>
+<h1>Open this site on your phone</h1>
+<p>Scan with the phone's camera. The phone must be on the same Wi-Fi as this computer.
+Turn on <b>Select</b> in the Clobber bar and tap anything to leave a note. <b>Copy</b> sends the notes here,
+then ask Claude to apply the Clobber notes.</p>${body}
+<p>If the phone cannot connect, the computer's firewall may be blocking incoming connections for Node.</p>`);
+}
+
 async function clobberRoute(req, res, url) {
+  if (url.pathname === '/__clobber/phone') {
+    if (!PHONE) { res.writeHead(404, { 'Content-Type': 'text/plain' }); return res.end('Start the helper with --phone to use Clobber on a phone.'); }
+    if (!isLocal(req)) { res.writeHead(403); return res.end(); }
+    return phonePage(res);
+  }
   if (url.pathname === '/__clobber/clobber.js') {
     res.writeHead(200, { 'Content-Type': 'text/javascript', 'Cache-Control': 'no-store' });
     return fs.createReadStream(OVERLAY).pipe(res);
@@ -97,6 +135,8 @@ async function findUpHost() {
 
 function proxy(req, res) {
   const headers = { ...req.headers, host: target.host, 'accept-encoding': 'identity' };
+  if (headers.cookie) headers.cookie = dropOurCookie(headers.cookie) || undefined;
+  if (!headers.cookie) delete headers.cookie;
   const up = http.request({ hostname: upHost, port: target.port || 80, path: req.url, method: req.method, headers }, upRes => {
     const h = { ...upRes.headers };
     if (h.location) h.location = h.location.replace(target.origin, '');
@@ -115,28 +155,47 @@ function proxy(req, res) {
   req.pipe(up);
 }
 
+// Anyone else on the network needs the token from the phone page's link. The link sets it as
+// a cookie and redirects to the same page without it, so it stays out of the notes' URLs.
+function allowed(req, res, url) {
+  if (isLocal(req) || cookieToken(req) === TOKEN) return true;
+  if (url.searchParams.get('clobber') === TOKEN) {
+    url.searchParams.delete('clobber');
+    res.writeHead(302, { Location: url.pathname + url.search,
+      'Set-Cookie': `clobber_token=${TOKEN}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800` });
+  } else {
+    res.writeHead(403, { 'Content-Type': 'text/plain' });
+    res.end('Clobber helper: scan the code on the computer (/__clobber/phone) to open this site here.');
+  }
+  res.end();
+  return false;
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
+  if (!allowed(req, res, url)) return;
   if (url.pathname.startsWith('/__clobber/')) return clobberRoute(req, res, url).catch(e => json(res, 500, { error: e.message }));
   return target ? proxy(req, res) : serveStatic(req, res, url);
 });
 // Dev servers' live reload uses websockets: pass them straight through.
 server.on('upgrade', (req, sock, head) => {
-  if (!target) return sock.destroy();
+  if (!target || !(isLocal(req) || cookieToken(req) === TOKEN)) return sock.destroy();
   const up = net.connect(+target.port || 80, upHost, () => {
     up.write(`${req.method} ${req.url} HTTP/1.1\r\n` +
-      Object.entries({ ...req.headers, host: target.host }).map(([k, v]) => `${k}: ${v}`).join('\r\n') + '\r\n\r\n');
+      Object.entries({ ...req.headers, host: target.host, cookie: dropOurCookie(req.headers.cookie) }).filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join('\r\n') + '\r\n\r\n');
     if (head && head.length) up.write(head);
     up.pipe(sock); sock.pipe(up);
   });
   up.on('error', () => sock.destroy()); sock.on('error', () => up.destroy());
 });
 server.on('error', e => {
-  if (e.code === 'EADDRINUSE' && port < 7400) { port++; server.listen(port, '127.0.0.1'); }
+  if (e.code === 'EADDRINUSE' && port < 7400) { port++; server.listen(port, BIND); }
   else { console.error('Clobber helper:', e.message); process.exit(1); }
 });
-findUpHost().then(() => server.listen(port, '127.0.0.1', () => {
-  fs.writeFileSync(path.join(HOME, 'helper.json'), JSON.stringify({ pid: process.pid, port, target: target ? target.origin : dir }));
+findUpHost().then(() => server.listen(port, BIND, () => {
+  const phone = PHONE ? `http://localhost:${port}/__clobber/phone` : null;
+  fs.writeFileSync(path.join(HOME, 'helper.json'), JSON.stringify({ pid: process.pid, port, target: target ? target.origin : dir, phone }));
   console.log(`Clobber helper ready: http://localhost:${port}  →  ${target ? target.origin : dir}`);
+  if (PHONE) console.log(`Phone: open ${phone} on this computer and scan the code (${lanIPs().join(', ') || 'no network address'})`);
   console.log(`Images: ${IMAGES}   Notes: ${path.join(NOTES, 'latest.md')}`);
 }));

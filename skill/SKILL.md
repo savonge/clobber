@@ -1,6 +1,6 @@
 ---
 name: clobber
-description: Point at a live page, say what should change, then apply it. Opens the user's site (a running dev server or a folder of HTML) through the Clobber helper so they can Cmd-click any element to leave a note, edit text in place, or swap an image, across several pages, then hand Claude the whole list at once. Use when the user types /clobber, asks to "review the page visually", "annotate the site", "leave notes on the page", or says "apply the Clobber notes".
+description: Point at a live page, say what should change, then apply it. Opens the user's site (a running dev server or a folder of HTML) through the Clobber helper so they can Cmd-click any element to leave a note, edit text in place, or swap an image, across several pages, on the computer or on their phone, then hand Claude the whole list at once. Use when the user types /clobber, asks to "review the page visually", "annotate the site", "leave notes on the page", "review it on my phone", or says "apply the Clobber notes".
 ---
 
 # /clobber
@@ -18,6 +18,7 @@ its own port and adds Clobber to each HTML page as it passes through.
 
 Files in this skill's folder:
 - `clobber-helper.js`: the helper (Node, no dependencies)
+- `qr.js`: the QR code for the phone link
 - `clobber.js`: the overlay it injects (same file as the Chrome extension's)
 
 ## `/clobber` or `/clobber <url | folder>`: start a session
@@ -51,6 +52,29 @@ Files in this skill's folder:
    - ↑ Parent widens the selection. Plain clicks work as usual, so they can browse.
    - When done, press **Copy summary** in the tray, then paste it here or just say
      "apply the Clobber notes".
+
+## `/clobber phone`: leave notes on a real phone
+
+For mobile layouts, review on the device itself. Start (or restart) the helper with
+`--phone` added:
+```bash
+node <this skill's folder>/clobber-helper.js --proxy http://localhost:3000 --phone
+```
+It then also listens on the computer's Wi-Fi address. Other devices need a one-time
+token, which the QR code's link sets as a cookie; without it they get 403.
+
+1. Open `http://localhost:<port>/__clobber/phone` (also in `~/.clobber/helper.json` as
+   `phone`) in the Browser pane, or give the user the link. It shows the QR code.
+2. Tell the user, in a few lines:
+   - Scan the code with the phone's camera. The phone must be on the same Wi-Fi.
+   - With **Select** on in the Clobber bar, a tap picks what it lands on instead of
+     following it. Turn Select off to scroll menus and follow links.
+   - ↑ Parent widens a tap that landed too deep, ↓ Child steps back.
+   - **Copy** sends the notes to this computer. Then say "apply the Clobber notes".
+3. If the phone cannot connect, the computer's firewall is probably blocking incoming
+   connections for Node, or the phone is on another network (a guest Wi-Fi, mobile data).
+
+Notes from the phone carry its own screen: viewport, pixel density, touch, browser.
 
 ## Applying the notes
 
@@ -97,5 +121,8 @@ whatever listens on its port). There is nothing to undo in the project.
   helper's URL to continue.
 - Notes are kept per browser origin, so they belong to the helper's port. Starting
   the helper on a different port starts with an empty list.
+- With `--phone`, the site is reachable from the local network for as long as the
+  helper runs (token-gated). Stop it with `/clobber off` when the review is done.
+- Absolute links to `localhost` in the site's own code point the phone at itself.
 - The Chrome extension does the same on any website without the helper. Its notes
   arrive the same way: the user pastes the summary.

@@ -76,6 +76,21 @@ of HTML), starts `skill/clobber-helper.js` and opens the site. The helper is a s
 proxy that adds Clobber to each page as it passes through: no project file is edited,
 so there is nothing to clean up afterwards. Requires Node 18 or later.
 
+## On your phone
+
+Mobile layouts are best reviewed on the phone itself. Start the helper with `--phone`
+(or type `/clobber phone`), open `http://localhost:7331/__clobber/phone` on the computer
+and scan the code with the phone's camera, on the same Wi-Fi.
+
+- With **Select** on in the Clobber bar, tap anything to leave a note or edit its text.
+  Turn Select off to scroll menus and follow links.
+- **↑ Parent** widens a tap that landed on something too small, **↓ Child** steps back.
+- **Copy** sends the notes to the computer (`~/.clobber/notes/latest.md`), so Claude
+  Code can apply them. Each note records the phone's viewport, pixel density and browser.
+
+The helper then listens on your local network, but other devices only get in with the
+one-time token in the code's link. Stop it when you are done.
+
 ## Try it
 
 `demo/` is a two-page sample site:
@@ -94,7 +109,8 @@ src/                      Chrome extension (load this folder unpacked)
   background/             per-tab on/off, toolbar badge, saving images to Downloads
 skill/                    Claude Code skill
   SKILL.md                what Claude does for /clobber and when applying notes
-  clobber-helper.js       proxy/static server that injects the overlay
+  clobber-helper.js       proxy/static server that injects the overlay (--phone for a phone)
+  qr.js                   tiny QR encoder for the phone link
   clobber.js              link to src/content/clobber.js
 demo/                     sample site for trying it out
 docs/v1/                  Clobber 1 (save-to-file editor), kept for reference

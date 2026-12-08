@@ -42,7 +42,7 @@
   let log = await load(K.log, []);
   let trayOpen = await load(K.open, false);
   // On/off: per tab in the extension (kept by the service worker), per site elsewhere.
-  let on = EXT ? !!(await chrome.runtime.sendMessage({ type: 'clobber:hello' }).catch(() => null))?.on : lsGet(K.on, true);
+  let on = EXT ? !!(await chrome.runtime.sendMessage({ type: 'clobber:hello' }).catch(() => null))?.on : TOUCH ? lsGet(K.on, true) : true;
   let view = 'notes'; // notes | log
   // Notes written in another tab show up here too.
   const external = (k, v) => {
@@ -104,8 +104,8 @@
     .tray.min { width: auto; }
     .thead { display: flex; align-items: center; gap: 8px; padding: 10px 12px; cursor: pointer; user-select: none; }
     .logo { font-weight: 700; font-size: 13px; letter-spacing: -.01em; }
-    .count { font-size: 12px; color: #aaa; flex: 1; white-space: nowrap; }
-    .count.hint { color: #fff; }
+    .count { font-size: 12px; color: #aaa; flex: 1; white-space: nowrap; display: flex; align-items: center; min-width: 0; }
+    .count.hint { color: #fff; margin: 0; }
     .kbd { display: inline-block; min-width: 18px; height: 18px; padding: 0 4px; margin-right: 5px; border-radius: 4px;
            background: #2a2a2a; box-shadow: inset 0 0 0 1px #4a4a4a, 0 1px 0 #4a4a4a; color: #fff;
            font-size: 11px; font-weight: 600; line-height: 18px; text-align: center; vertical-align: 1px; }
@@ -608,7 +608,7 @@
     // Until the first note, the pill says how to make one.
     const hint = on && !notes.length;
     // With notes, the pill carries the count, a view/hide toggle for the list and Copy, always in reach.
-    const count = !on ? 'Off' : hint ? (TOUCH ? (picking ? 'Tap anything to add a note' : 'Taps browse. Select to add notes') : `<span class="kbd">${MODLABEL}</span>click anything to add a note`)
+    const count = !on ? 'Off' : hint ? (TOUCH ? (picking ? 'Tap to add a note' : 'Taps browse. Select to add notes') : `<span class="kbd">${MODLABEL}</span>click to add a note`)
       : `<span class="notes" title="${trayOpen ? 'Hide' : 'Show'} the list">${plural(notes.length, 'note')}` +
         // the list opens upward, so the caret points up while closed and down while open
         `<svg class="caret${trayOpen ? ' open' : ''}" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.5 5 3.5 8 6.5"/></svg></span>`;
@@ -622,8 +622,8 @@
         <button class="btn ${view === 'log' ? 'cur' : ''}" data-view="log">Log (${log.length})</button></div><div class="list">`;
       if (view === 'notes') {
         if (!notes.length) body += TOUCH
-          ? `<div class="empty">With <b>Select</b> on, tap anything to leave a note.<br>Text gets edited in place.<br>Turn Select off to scroll menus and follow links.</div>`
-          : `<div class="empty">Hold <b>${MODLABEL}</b> and click anything to leave a note.<br>Text gets edited in place.<br>Plain clicks work as usual, so browse freely.</div>`;
+          ? `<div class="empty">With <b>Select</b> on, tap to leave a note.<br>Text gets edited in place.<br>Turn Select off to scroll menus and follow links.</div>`
+          : `<div class="empty">Hold <b>${MODLABEL}</b> and click to leave a note.<br>Text gets edited in place.<br>Plain clicks work as usual, so browse freely.</div>`;
         pagesIn(notes).forEach(u => {
           body += `<div class="page">${esc(new URL(u).pathname)}</div>`;
           notes.forEach((n, i) => {
@@ -644,9 +644,9 @@
       body += `</div></div>`;
       if (view === 'notes' && notes.length) body += `<div class="actions"><button class="btn" data-act="clear">Clear all</button></div>`;
     }
-    // The extension's toolbar button is its on/off switch. Elsewhere (the skill, a plain
-    // <script>) there is no toolbar, so the switch sits with the name, Copy stays on the right.
-    const sw = EXT ? '' : `<span class="switch ${on ? 'on' : ''}" title="${on ? 'Turn Clobber off' : 'Turn Clobber on'}"></span>`;
+    // The extension's toolbar button is its on/off switch, and on a desktop Clobber stays on:
+    // plain clicks already pass through. Only phones, with no toolbar or Cmd key, get a switch here.
+    const sw = EXT || !TOUCH ? '' : `<span class="switch ${on ? 'on' : ''}" title="${on ? 'Turn Clobber off' : 'Turn Clobber on'}"></span>`;
     tray.innerHTML = `<div class="thead">${sw}<span class="logo">Clobber</span><span class="count${hint ? ' hint' : ''}">${count}</span>${pickBtn}${copyBtn}</div>${body}`;
   }
   tray.addEventListener('click', e => {
@@ -664,7 +664,7 @@
     }
     if (t.dataset.recopy) { copy(log[+t.dataset.recopy].md).then(() => toast('Copied again')); return; }
     if (t.dataset.act === 'copy') { copySummary(); return; }
-    if (t.dataset.act === 'pick') { picking = !picking; if (!picking) endEdit(false); renderTray(); toast(picking ? 'Select on: tap anything to add a note' : 'Select off: taps browse the page'); return; }
+    if (t.dataset.act === 'pick') { picking = !picking; if (!picking) endEdit(false); renderTray(); toast(picking ? 'Select on: tap to add a note' : 'Select off: taps browse the page'); return; }
     if (t.dataset.act === 'clear') { if (confirm(`Clear ${plural(notes.length, 'note')}?`)) { notes = []; save(K.notes, notes); renderPins(); renderTray(); } return; }
     if (t.classList.contains('thead') && on) { trayOpen = !trayOpen; save(K.open, trayOpen); renderTray(); }
   });
@@ -759,7 +759,7 @@
   }
   const k = `<span class="kbd">${MODLABEL}</span>`;
   const nw = t => `<span style="white-space:nowrap">${t}</span>`;
-  const announce = () => TOUCH ? toast('Edit mode on · tap anything to add a note', 3200) : toast(`Edit mode on · ${nw(`hold ${k} to see`)}, ${nw(`${k}-click to add a note`)}`, 3200, true);
+  const announce = () => TOUCH ? toast('Edit mode on · tap to add a note', 3200) : toast(`Edit mode on · ${nw(`hold ${k} to see`)}, ${nw(`${k}-click to add a note`)}`, 3200, true);
 
   // ---------- on / off ----------
   // `announce` is set when the user just switched it on (toolbar, shortcut or tray),

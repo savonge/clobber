@@ -72,7 +72,7 @@ h1{font-size:22px;margin:0 0 8px}figure{margin:24px 0;display:inline-block;text-
 code{font:13px ui-monospace,Menlo,monospace}p{color:#555}</style>
 <h1>Open this site on your phone</h1>
 <p>Scan with the phone's camera. The phone must be on the same Wi-Fi as this computer.
-Turn on <b>Select</b> in the Clobber bar and tap anything to leave a note. <b>Copy</b> sends the notes here,
+Turn on <b>Select</b> in the Clobber bar and tap to leave a note. <b>Copy</b> sends the notes here,
 then ask Claude to apply the Clobber notes.</p>${body}
 <p>If the phone cannot connect, the computer's firewall may be blocking incoming connections for Node.</p>`);
 }
@@ -192,7 +192,11 @@ server.on('error', e => {
   if (e.code === 'EADDRINUSE' && port < 7400) { port++; server.listen(port, BIND); }
   else { console.error('Clobber helper:', e.message); process.exit(1); }
 });
-findUpHost().then(() => server.listen(port, BIND, () => {
+// Listening on every address does not collide with a server bound only to 127.0.0.1
+// (macOS lets both have the port), so in phone mode skip ports where something answers.
+const busy = p => new Promise(r => { const c = net.connect(p, '127.0.0.1', () => { c.destroy(); r(true); }); c.on('error', () => r(false)); });
+async function freePort() { if (PHONE) while (port < 7400 && await busy(port)) port++; }
+findUpHost().then(freePort).then(() => server.listen(port, BIND, () => {
   const phone = PHONE ? `http://localhost:${port}/__clobber/phone` : null;
   fs.writeFileSync(path.join(HOME, 'helper.json'), JSON.stringify({ pid: process.pid, port, target: target ? target.origin : dir, phone }));
   console.log(`Clobber helper ready: http://localhost:${port}  →  ${target ? target.origin : dir}`);
